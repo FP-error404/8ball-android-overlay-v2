@@ -26,6 +26,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import com.poolpredictor2.R
 import com.poolpredictor2.ThemeManager
 import kotlin.math.hypot
 import kotlin.math.max
@@ -87,7 +88,7 @@ class OverlayMenu(
 
     private val collapseRunnable = Runnable { if (expanded) collapse() }
 
-    // ------------------------------------------------------------------ siklus hidup
+    // [STRIPPED 66 bytes] siklus hidup
 
     fun show() {
         root = MenuRoot(context)
@@ -100,7 +101,7 @@ class OverlayMenu(
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = (8 * density).toInt()
-            y = (60 * density).toInt()   // di antara tombol menu game dan bar power
+            y = (60 * density).toInt()
         }
         build()
         windowManager.addView(root, params)
@@ -113,7 +114,7 @@ class OverlayMenu(
         }
     }
 
-    // ------------------------------------------------------------------ status
+    // [STRIPPED 66 bytes] status
 
     fun updateStatus(status: MenuStatus) {
         lastStatus = status
@@ -146,7 +147,7 @@ class OverlayMenu(
         }
     }
 
-    // ------------------------------------------------------------------ membangun UI
+    // [STRIPPED 66 bytes] membangun UI
 
     private fun dp(v: Float): Int = (v * density * scale + 0.5f).toInt().coerceAtLeast(1)
 
@@ -230,7 +231,6 @@ class OverlayMenu(
         lp.leftMargin = dp(6f)
         box.addView(mini, lp)
 
-        // Seret = pindah, ketuk = buka menu
         attachDragAndTap(bubble, onTap = { expand() })
         bubbleBox = box
         return box
@@ -250,11 +250,10 @@ class OverlayMenu(
             setPadding(edge, edge, edge, edge)
         }
 
-        // ---- Header: banner FP-error404 (cadangan: logo 30dp + teks jika banner gagal dimuat) ----
         val minBtn = circleButton("—") { collapse() }
         val closeBtn = circleButton("✕") { onClose() }
 
-        val bannerDrawable = loadDrawable("banner_fp")
+        val bannerDrawable = loadDrawable(R.drawable.banner_fp)
         val headerView: View
         if (bannerDrawable != null) {
             val frame = FrameLayout(context)
@@ -315,7 +314,6 @@ class OverlayMenu(
             )
         }
 
-        // ---- Isi menu (dengan padding sendiri; banner memenuhi lebar penuh) ----
         val body = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10f), dp(2f), dp(10f), dp(8f))
@@ -327,7 +325,6 @@ class OverlayMenu(
             )
         )
 
-        // ---- Tab ----
         val tabs = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -357,7 +354,6 @@ class OverlayMenu(
         tabsLp.topMargin = dp(8f)
         body.addView(tabs, tabsLp)
 
-        // ---- Konten (bisa digulir) ----
         val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         contentList = list
         val scroll = ScrollView(context).apply {
@@ -365,13 +361,11 @@ class OverlayMenu(
             addView(list)
         }
         val (_, screenH) = screenSize()
-        // Tinggi daftar menyesuaikan sisa layar (banner 90dp memakan tempat); sisanya digulir
         val contentH = max(dp(90f), min(dp(210f), screenH - dp(235f)))
         val slp = LinearLayout.LayoutParams(dp(330f), contentH)
         slp.topMargin = dp(6f)
         body.addView(scroll, slp)
 
-        // ---- Status ----
         val statusBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = rounded(Color.argb(190, 0, 0, 0), 8f, theme.accent, 1f)
@@ -392,14 +386,10 @@ class OverlayMenu(
         return menu
     }
 
-    /**
-     * Muat gambar dari res/drawable* berdasarkan nama. Dengan cara ini build TIDAK gagal
-     * walaupun file gambar belum ada; hasilnya null dan tampilan cadangan dipakai.
-     */
-    private fun loadDrawable(name: String): Drawable? =
+    /** Muat gambar dari res/drawable-nodpi via R.drawable - gagal build kalo file gak ada, jangan fallback diam-diam. */
+    private fun loadDrawable(resId: Int): Drawable? =
         try {
-            val id = context.resources.getIdentifier(name, "drawable", context.packageName)
-            if (id == 0) null else context.resources.getDrawable(id, null)
+            context.resources.getDrawable(resId, null)
         } catch (e: Throwable) {
             null
         }
@@ -410,7 +400,6 @@ class OverlayMenu(
         }
     }
 
-    /** Sudut membulat hanya di atas: sisi bawah sengaja diperpanjang keluar view. */
     private fun topRoundedOutline(radiusPx: Float) = object : ViewOutlineProvider() {
         override fun getOutline(view: View, outline: Outline) {
             outline.setRoundRect(0, 0, view.width, view.height + radiusPx.toInt(), radiusPx)
@@ -419,7 +408,7 @@ class OverlayMenu(
 
     /** Logo tengkorak FP-error404. Jika gambar gagal dimuat, kembali ke mahkota gambar-kode. */
     private fun logoView(paddingDp: Float): View {
-        val d = loadDrawable("logo_fp") ?: return CrownView(context)
+        val d = loadDrawable(R.drawable.logo_fp) ?: return CrownView(context)
         return ImageView(context).apply {
             setImageDrawable(d)
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -533,8 +522,6 @@ class OverlayMenu(
         }
     }
 
-    // ------------------------------------------------------------------ baris menu
-
     private fun rowContainer(): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
@@ -639,8 +626,6 @@ class OverlayMenu(
         return row
     }
 
-    // ------------------------------------------------------------------ buka/tutup & seret
-
     private fun expand() {
         expanded = true
         applyVisibility()
@@ -684,7 +669,6 @@ class OverlayMenu(
         }
     }
 
-    /** Seret memindahkan jendela; ketukan singkat (tanpa geser) memanggil onTap. */
     private fun attachDragAndTap(target: View, onTap: () -> Unit) {
         val slop = 10f * density
         var startX = 0
@@ -726,7 +710,6 @@ class OverlayMenu(
         attachDragAndTap(target, onTap = {})
     }
 
-    /** Setiap sentuhan di dalam menu menunda penutupan otomatis. */
     private inner class MenuRoot(ctx: Context) : FrameLayout(ctx) {
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             scheduleCollapse()
@@ -734,9 +717,6 @@ class OverlayMenu(
         }
     }
 
-    // ------------------------------------------------------------------ view kustom
-
-    /** Toggle merah berbentuk pil. */
     private inner class SwitchView(
         ctx: Context,
         private var checked: Boolean,
@@ -768,7 +748,6 @@ class OverlayMenu(
         }
     }
 
-    /** Logo mahkota yang digambar dengan Path (tanpa file gambar). */
     private inner class CrownView(ctx: Context) : View(ctx) {
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = theme.highlight
