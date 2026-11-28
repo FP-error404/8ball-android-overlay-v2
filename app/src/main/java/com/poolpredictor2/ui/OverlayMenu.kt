@@ -26,7 +26,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
-import com.poolpredictor2.R
 import com.poolpredictor2.ThemeManager
 import kotlin.math.hypot
 import kotlin.math.max
@@ -255,7 +254,7 @@ class OverlayMenu(
         val minBtn = circleButton("—") { collapse() }
         val closeBtn = circleButton("✕") { onClose() }
 
-        val bannerDrawable = loadDrawable(R.drawable.banner_fp)
+        val bannerDrawable = loadDrawable("banner_fp")
         val headerView: View
         if (bannerDrawable != null) {
             val frame = FrameLayout(context)
@@ -393,10 +392,14 @@ class OverlayMenu(
         return menu
     }
 
-    /** Muat gambar dari res/drawable-nodpi; null jika gagal (cadangan dipakai). */
-    private fun loadDrawable(resId: Int): Drawable? =
+    /**
+     * Muat gambar dari res/drawable* berdasarkan nama. Dengan cara ini build TIDAK gagal
+     * walaupun file gambar belum ada; hasilnya null dan tampilan cadangan dipakai.
+     */
+    private fun loadDrawable(name: String): Drawable? =
         try {
-            context.resources.getDrawable(resId, null)
+            val id = context.resources.getIdentifier(name, "drawable", context.packageName)
+            if (id == 0) null else context.resources.getDrawable(id, null)
         } catch (e: Throwable) {
             null
         }
@@ -416,7 +419,7 @@ class OverlayMenu(
 
     /** Logo tengkorak FP-error404. Jika gambar gagal dimuat, kembali ke mahkota gambar-kode. */
     private fun logoView(paddingDp: Float): View {
-        val d = loadDrawable(R.drawable.logo_fp) ?: return CrownView(context)
+        val d = loadDrawable("logo_fp") ?: return CrownView(context)
         return ImageView(context).apply {
             setImageDrawable(d)
             scaleType = ImageView.ScaleType.FIT_CENTER
