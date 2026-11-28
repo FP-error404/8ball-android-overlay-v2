@@ -2,6 +2,7 @@ package com.poolpredictor2.ui
 
 import android.content.Context
 import android.content.res.ColorStateList
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Outline
 import android.graphics.Color
@@ -9,6 +10,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
@@ -26,7 +28,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
-import com.poolpredictor2.R
 import com.poolpredictor2.ThemeManager
 import kotlin.math.hypot
 import kotlin.math.max
@@ -43,12 +44,12 @@ data class MenuStatus(
 )
 
 /**
- * Bubble mahkota yang bisa diseret; diketuk untuk membuka menu bertema Blood Moon
- * dengan tiga tab (Aiming, Power & Spin, HUD & Overlay).
+  * Bubble mahkota yang bisa diseret; diketuk untuk membuka menu bertema Blood Moon
+  * dengan tiga tab (Aiming, Power & Spin, HUD & Overlay).
  *
- * Semua ada dalam SATU jendela overlay yang ukurannya mengikuti isi (WRAP_CONTENT),
- * jadi sentuhan di luar bubble/menu tetap tembus ke game.
- * Fitur yang belum tersedia ditampilkan terkunci dengan label "SEGERA".
+  * Semua ada dalam SATU jendela overlay yang ukurannya mengikuti isi (WRAP_CONTENT),
+  * jadi sentuhan di luar bubble/menu tetap tembus ke game.
+  * Fitur yang belum tersedia ditampilkan terkunci dengan label "SEGERA".
  */
 class OverlayMenu(
     private val context: Context,
@@ -253,7 +254,7 @@ class OverlayMenu(
         val minBtn = circleButton("—") { collapse() }
         val closeBtn = circleButton("✕") { onClose() }
 
-        val bannerDrawable = loadDrawable(R.drawable.banner_fp)
+        val bannerDrawable = loadDrawable("banner_fp.png")
         val headerView: View
         if (bannerDrawable != null) {
             val frame = FrameLayout(context)
@@ -386,10 +387,13 @@ class OverlayMenu(
         return menu
     }
 
-    /** Muat gambar dari res/drawable-nodpi via R.drawable - gagal build kalo file gak ada, jangan fallback diam-diam. */
-    private fun loadDrawable(resId: Int): Drawable? =
+    /** Muat gambar dari assets/ - gak lewat R.drawable, jadi gak peduli header PNG/JPG/WebP. */
+    private fun loadDrawable(fileName: String): Drawable? =
         try {
-            context.resources.getDrawable(resId, null)
+            context.assets.open(fileName).use { input ->
+                val bitmap = BitmapFactory.decodeStream(input)
+                if (bitmap != null) BitmapDrawable(context.resources, bitmap) else null
+            }
         } catch (e: Throwable) {
             null
         }
@@ -408,7 +412,7 @@ class OverlayMenu(
 
     /** Logo tengkorak FP-error404. Jika gambar gagal dimuat, kembali ke mahkota gambar-kode. */
     private fun logoView(paddingDp: Float): View {
-        val d = loadDrawable(R.drawable.logo_fp) ?: return CrownView(context)
+        val d = loadDrawable("logo_fp.png") ?: return CrownView(context)
         return ImageView(context).apply {
             setImageDrawable(d)
             scaleType = ImageView.ScaleType.FIT_CENTER
