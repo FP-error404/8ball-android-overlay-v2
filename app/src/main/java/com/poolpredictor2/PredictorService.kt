@@ -14,6 +14,9 @@ import android.media.projection.MediaProjectionManager
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.Display
+import com.poolpredictor2.ui.MenuStatus
+import com.poolpredictor2.ui.OverlayMenu
+import com.poolpredictor2.ui.OverlaySettings
 import com.poolpredictor2.vision.CueBallDetector
 import com.poolpredictor2.vision.CueBallState
 import com.poolpredictor2.vision.StickDetector
@@ -61,7 +64,7 @@ class PredictorService : Service() {
     private lateinit var windowManager: WindowManager
     private lateinit var themeManager: ThemeManager
     private lateinit var overlayCanvasView: TrajectoryOverlayView
-    private lateinit var controlPanelView: View
+    private var menu: OverlayMenu? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isRunning = false
@@ -74,8 +77,6 @@ class PredictorService : Service() {
     private var captureHandler: Handler? = null
     private var displayManager: DisplayManager? = null
     private var displayListener: DisplayManager.DisplayListener? = null
-    private var captureStatusText: TextView? = null
-    private var tableStatusText: TextView? = null
     private var frameCount = 0
     private var lastFpsTime = 0L
     @Volatile private var lastFps = 0f
@@ -98,19 +99,23 @@ class PredictorService : Service() {
     @Volatile private var detectedCue: CueBallState? = null
     private var cueMissCount = 0          // hanya diakses dari thread capture
     private var lastCueTime = 0L          // hanya diakses dari thread capture
-    private var cueStatusText: TextView? = null
+    private var lastCueSeenTime = 0L      // terakhir bola putih benar-benar terlihat (thread capture)
 
     // ---- Stik / sudut bidik asli ----
     @Volatile private var detectedAim: StickState? = null
     private var stickMissCount = 0        // hanya diakses dari thread capture
-    private var stickStatusText: TextView? = null
 
     // ---- Render on-demand ----
     @Volatile private var overlayDirty = true
     private var lastDrawTime = 0L
 
-    private var mockAimAngleDeg = -18.5f
-    private var mockCuePower = 0.72f
+    // Sudut manual & power sekarang dikendalikan dari menu (OverlaySettings)
+    private var mockAimAngleDeg: Float
+        get() = OverlaySettings.manualAngleDeg
+        set(v) { OverlaySettings.manualAngleDeg = v }
+    private var mockCuePower: Float
+        get() = OverlaySettings.cuePower
+        set(v) { OverlaySettings.cuePower = v }
 
     private val renderLoop = object : Runnable {
         override fun run() {
@@ -131,7 +136,7 @@ class PredictorService : Service() {
         themeManager = ThemeManager(this)
 
         setupTrajectoryOverlay()
-        setupFloatingControlPanel()
+        setupMenu()
 
         isRunning = true
         mainHandler.post(renderLoop)
@@ -333,6 +338,7 @@ class PredictorService : Service() {
                     lastDetectTime = 0L
                     cueMissCount = 0
                     lastCueTime = 0L
+                    lastCueSeenTime = 0L
                     stickMissCount = 0
                 }
 
@@ -364,13 +370,36 @@ class PredictorService : Service() {
                 val table = tableRegion
                 if (cueDue && table != null) {
                     lastCueTime = uptime
-                    val cue = CueBallDetector.detect(
-                        plane.buffer, img.width, img.height, plane.rowStride, plane.pixelStride,
-                        (table.left * img.width).toInt(),
-                        (table.top * img.height).toInt(),
-                        (table.right * img.width).toInt(),
-                        (table.bottom * img.height).toInt()
-                    )
+                    val tl = (table.left * img.width).toInt()
+                    val tt = (table.top * img.height).toInt()
+                    val tr = (table.right * img.width).toInt()
+                    val tb = (table.bottom * img.height).toInt()
+                    val lastCue = detectedCue
+                    var cue: CueBallState? = null
+                    if (lastCue != null) {
+                        // Lacak dari posisi terakhir (tahan cincin/garis bidik game di atas bola)
+                        val tracked = CueBallDetector.track(
+                            plane.buffer, img.width, img.height,
+                            plane.rowStride, plane.pixelStride,
+                            lastCue, tl, tr
+                        )
+                        if (tracked.state != null) {
+                            cue = tracked.state
+                            lastCueSeenTime = uptime
+                        } else if (tracked.occupied &&
+                            uptime - lastCueSeenTime < Config.CUE_HOLD_MS
+                        ) {
+                            cue = lastCue   // tertutup total tapi posisi lama masih terisi: tahan
+                        }
+                    }
+                    if (cue == null) {
+                        cue = CueBallDetector.acquire(
+                            plane.buffer, img.width, img.height,
+                            plane.rowStride, plane.pixelStride,
+                            tl, tt, tr, tb
+                        )
+                        if (cue != null) lastCueSeenTime = uptime
+                    }
                     handleCue(cue)
 
                     // Stik dicari hanya jika bola putih ditemukan (garis stik melewati bola putih)
@@ -464,7 +493,7 @@ class PredictorService : Service() {
                 while (delta > 180f) delta -= 360f
                 while (delta < -180f) delta += 360f
                 if (kotlin.math.abs(delta) < 15f) {
-                    var a = prev.aimAngleDeg + 0.6f * delta
+                    var a = prev.aimAngleDeg + OverlaySettings.aimSpeed * delta
                     while (a > 180f) a -= 360f
                     while (a <= -180f) a += 360f
                     a
@@ -502,40 +531,49 @@ class PredictorService : Service() {
     }
 
     private fun setCaptureStatus(text: String) {
-        captureStatusText?.text = text
+        menu?.setCaptureMessage(text)
     }
 
-    /** Main thread. Menampilkan ukuran frame, rotasi nyata, fps, dan status meja. */
+    /** Main thread. Mengirim ringkasan status ke menu dan HUD mini. */
     private fun refreshStatus() {
-        if (virtualDisplay != null) {
-            captureStatusText?.text =
-                "Capture: ${capW}x${capH} | rot ${lastRotation * 90}° | %.0f fps".format(lastFps)
-        }
+        val capturing = virtualDisplay != null
+        val table = tableRegion
         val cue = detectedCue
-        cueStatusText?.text = if (virtualDisplay == null || tableRegion == null) {
-            "Bola putih: -"
-        } else if (cue == null) {
-            "Bola putih: mencari..."
-        } else {
-            "Bola putih: (${(cue.x * realW).toInt()}, ${(cue.y * realH).toInt()})"
-        }
         val aim = detectedAim
-        stickStatusText?.text = if (virtualDisplay == null || cue == null) {
-            "Sudut: manual"
-        } else if (aim == null) {
-            "Sudut: manual (stik tak terlihat)"
-        } else {
-            "Sudut: %.1f° (stik)".format(aim.aimAngleDeg)
+
+        val fpsText = if (capturing) "%.0f".format(lastFps) else "-"
+        val tableText = when {
+            !capturing -> "-"
+            table == null -> "mencari..."
+            else -> {
+                val w = ((table.right - table.left) * realW).toInt()
+                val h = ((table.bottom - table.top) * realH).toInt()
+                "✓ ${w}x${h}"
+            }
         }
-        val t = tableRegion
-        tableStatusText?.text = if (virtualDisplay == null) {
-            "Meja: -"
-        } else if (t == null) {
-            "Meja: mencari..."
-        } else {
-            val w = ((t.right - t.left) * realW).toInt()
-            val h = ((t.bottom - t.top) * realH).toInt()
-            "Meja: ${w}x${h} px"
+        val cueText = when {
+            !capturing || table == null -> "-"
+            cue == null -> "mencari..."
+            else -> "✓ (${(cue.x * realW).toInt()}, ${(cue.y * realH).toInt()})"
+        }
+        val angleText = when {
+            capturing && cue != null && aim != null -> "%.1f° (stik)".format(aim.aimAngleDeg)
+            capturing && cue != null -> "manual"
+            else -> "-"
+        }
+
+        menu?.updateStatus(
+            MenuStatus(
+                fpsText = fpsText,
+                tableText = tableText,
+                cueText = cueText,
+                angleText = angleText,
+                tableOk = capturing && table != null,
+                cueOk = capturing && table != null && cue != null
+            )
+        )
+        if (capturing) {
+            menu?.setCaptureMessage("Capture: ${capW}x${capH} | rot ${lastRotation * 90}° | Mode: Offline")
         }
     }
 
@@ -546,9 +584,8 @@ class PredictorService : Service() {
         if (::overlayCanvasView.isInitialized) {
             try { windowManager.removeView(overlayCanvasView) } catch (_: Exception) {}
         }
-        if (::controlPanelView.isInitialized) {
-            try { windowManager.removeView(controlPanelView) } catch (_: Exception) {}
-        }
+        menu?.destroy()
+        menu = null
         super.onDestroy()
     }
 
@@ -579,130 +616,17 @@ class PredictorService : Service() {
         windowManager.addView(overlayCanvasView, params)
     }
 
-    private fun setupFloatingControlPanel() {
-        val theme = themeManager.currentTheme
-
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(theme.panel)
-            setPadding(28, 20, 28, 20)
-        }
-
-        val titleText = TextView(this).apply {
-            text = "POOL PREDICTOR V2 [MOCK]"
-            setTextColor(theme.highlight)
-            textSize = 12f
-        }
-
-        val infoText = TextView(this).apply {
-            text = "Angle: ${mockAimAngleDeg}° | Power: ${(mockCuePower * 100).toInt()}%"
-            setTextColor(theme.textPrimary)
-            textSize = 11f
-        }
-
-        val angleSlider = SeekBar(this).apply {
-            max = 360
-            progress = (mockAimAngleDeg + 180f).toInt()
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    mockAimAngleDeg = progress - 180f
-                    overlayDirty = true
-                    infoText.text = "Angle: ${"%.1f".format(mockAimAngleDeg)}° | Power: ${(mockCuePower * 100).toInt()}%"
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-            })
-        }
-
-        val powerSlider = SeekBar(this).apply {
-            max = 100
-            progress = (mockCuePower * 100).toInt()
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    mockCuePower = (progress.coerceAtLeast(5)) / 100f
-                    overlayDirty = true
-                    infoText.text = "Angle: ${"%.1f".format(mockAimAngleDeg)}° | Power: ${(mockCuePower * 100).toInt()}%"
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-            })
-        }
-
-        val captureText = TextView(this).apply {
-            text = "Capture: belum aktif"
-            setTextColor(theme.textPrimary)
-            textSize = 11f
-        }
-        captureStatusText = captureText
-
-        val tableText = TextView(this).apply {
-            text = "Meja: -"
-            setTextColor(theme.textPrimary)
-            textSize = 11f
-        }
-        tableStatusText = tableText
-
-        val cueText = TextView(this).apply {
-            text = "Bola putih: -"
-            setTextColor(theme.textPrimary)
-            textSize = 11f
-        }
-        cueStatusText = cueText
-
-        val stickText = TextView(this).apply {
-            text = "Sudut: manual"
-            setTextColor(theme.textPrimary)
-            textSize = 11f
-        }
-        stickStatusText = stickText
-
-        container.addView(titleText)
-        container.addView(infoText)
-        container.addView(captureText)
-        container.addView(tableText)
-        container.addView(cueText)
-        container.addView(stickText)
-        container.addView(angleSlider)
-        container.addView(powerSlider)
-
-        val panelParams = WindowManager.LayoutParams(
-            480,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            getOverlayLayoutType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = 40
-            y = 40
-        }
-
-        var initialX = 0
-        var initialY = 0
-        var initialTouchX = 0f
-        var initialTouchY = 0f
-
-        container.setOnTouchListener { _, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    initialX = panelParams.x
-                    initialY = panelParams.y
-                    initialTouchX = event.rawX
-                    initialTouchY = event.rawY
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    panelParams.x = initialX + (event.rawX - initialTouchX).toInt()
-                    panelParams.y = initialY + (event.rawY - initialTouchY).toInt()
-                    windowManager.updateViewLayout(container, panelParams)
-                    true
-                }
-                else -> false
-            }
-        }
-
-        controlPanelView = container
-        windowManager.addView(controlPanelView, panelParams)
+    private fun setupMenu() {
+        val m = OverlayMenu(
+            context = this,
+            windowManager = windowManager,
+            layoutType = getOverlayLayoutType(),
+            theme = themeManager.currentTheme,
+            onRedraw = { overlayDirty = true },
+            onClose = { stopSelf() }
+        )
+        menu = m
+        m.show()
     }
 
     private inner class TrajectoryOverlayView(context: Context) : FrameLayout(context) {
@@ -763,6 +687,8 @@ class PredictorService : Service() {
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            // Sembunyikan overlay dari menu: tidak menggambar apa pun (deteksi tetap berjalan)
+            if (OverlaySettings.overlayHidden) return
             val theme = themeManager.currentTheme
 
             // Batas meja: dari hasil deteksi kain (koordinat relatif frame -> layar -> view).
@@ -905,17 +831,21 @@ class PredictorService : Service() {
             canvas.save()
             canvas.clipRect(tableBounds.left, tableBounds.top, tableBounds.right, tableBounds.bottom)
 
-            prediction.cueLine?.let { line ->
-                canvas.drawLine(line.start.x, line.start.y, line.end.x, line.end.y, cueLinePaint)
+            if (OverlaySettings.longGuideline) {
+                prediction.cueLine?.let { line ->
+                    canvas.drawLine(line.start.x, line.start.y, line.end.x, line.end.y, cueLinePaint)
+                }
             }
 
-            prediction.ghostBallCenter?.let { ghost ->
-                canvas.drawCircle(ghost.x, ghost.y, ballRadius, ghostBallPaint)
+            if (OverlaySettings.ghostBall) {
+                prediction.ghostBallCenter?.let { ghost ->
+                    canvas.drawCircle(ghost.x, ghost.y, ballRadius, ghostBallPaint)
+                }
             }
 
             val targetNum = prediction.targetBallNumber
             val targetLine = prediction.targetLine
-            if (targetNum != null && targetLine != null) {
+            if (OverlaySettings.ghostBall && targetNum != null && targetLine != null) {
                 val ballStyle = Config.getBallVisualStyle(targetNum)
                 targetSolidPaint.color = Color.parseColor(ballStyle.colorHex)
 

@@ -45,6 +45,10 @@ object Config {
     const val CUE_DETECT_INTERVAL_MS = 100L
     const val CUE_MISS_LIMIT = 6
 
+    // Bola putih tertutup cincin/garis bidik game: posisi terakhir ditahan selama ini
+    // (selama posisi lama masih terisi). Bola yang sudah pindah dilepas seketika.
+    const val CUE_HOLD_MS = 10000L
+
     // Stik: jumlah gagal berturut-turut sebelum sudut kembali ke slider manual
     const val STICK_MISS_LIMIT = 5
 
