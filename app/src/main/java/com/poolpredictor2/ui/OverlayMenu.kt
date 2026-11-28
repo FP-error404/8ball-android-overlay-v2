@@ -3,11 +3,13 @@ package com.poolpredictor2.ui
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Canvas
+import android.graphics.Outline
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -15,15 +17,19 @@ import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import com.poolpredictor2.R
 import com.poolpredictor2.ThemeManager
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 
 /** Ringkasan status yang ditampilkan di menu dan HUD mini. */
@@ -193,10 +199,8 @@ class OverlayMenu(
                 setStroke(dp(2f), theme.highlight)
             }
         }
-        val crown = CrownView(context)
-        val pad = dp(10f)
-        crown.setPadding(pad, pad, pad, pad)
-        bubble.addView(crown, FrameLayout.LayoutParams(dp(50f), dp(50f)))
+        val logo = logoView(paddingDp = 5f)
+        bubble.addView(logo, FrameLayout.LayoutParams(dp(50f), dp(50f)))
 
         val dot = View(context)
         val dotDrawable = GradientDrawable().apply {
@@ -243,40 +247,86 @@ class OverlayMenu(
             bg.cornerRadius = dp(14f).toFloat()
             bg.setStroke(dp(1.5f), theme.highlight)
             background = bg
-            setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+            val edge = dp(1.5f)
+            setPadding(edge, edge, edge, edge)
         }
 
-        // ---- Header ----
-        val header = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(CrownView(context), LinearLayout.LayoutParams(dp(30f), dp(30f)))
-
-        val titleBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        titleBox.addView(TextView(context).apply {
-            text = "CHILL WIN TITAN"
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, Typeface.BOLD_ITALIC)
-            textSize = 15f * scale
-        })
-        titleBox.addView(TextView(context).apply {
-            text = "8 BALL CV OVERLAY  ·  v1.0"
-            setTextColor(theme.textSecondary)
-            textSize = 8f * scale
-        })
-        val tlp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        tlp.leftMargin = dp(8f)
-        header.addView(titleBox, tlp)
-
+        // ---- Header: banner FP-error404 (cadangan: logo 30dp + teks jika banner gagal dimuat) ----
         val minBtn = circleButton("—") { collapse() }
         val closeBtn = circleButton("✕") { onClose() }
-        header.addView(minBtn, LinearLayout.LayoutParams(dp(28f), dp(28f)))
-        val clp = LinearLayout.LayoutParams(dp(28f), dp(28f))
-        clp.leftMargin = dp(6f)
-        header.addView(closeBtn, clp)
-        attachDragOnly(header)
-        menu.addView(header)
+
+        val bannerDrawable = loadDrawable(R.drawable.banner_fp)
+        val headerView: View
+        if (bannerDrawable != null) {
+            val frame = FrameLayout(context)
+            val banner = ImageView(context).apply {
+                setImageDrawable(bannerDrawable)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                clipToOutline = true
+                outlineProvider = topRoundedOutline(dp(12.5f).toFloat())
+            }
+            frame.addView(
+                banner,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(90f))
+            )
+            val buttons = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            buttons.addView(minBtn, LinearLayout.LayoutParams(dp(26f), dp(26f)))
+            val clp = LinearLayout.LayoutParams(dp(26f), dp(26f))
+            clp.leftMargin = dp(5f)
+            buttons.addView(closeBtn, clp)
+            val blp = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            )
+            blp.topMargin = dp(6f)
+            blp.rightMargin = dp(6f)
+            frame.addView(buttons, blp)
+            attachDragOnly(frame)
+            headerView = frame
+        } else {
+            val header = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10f), dp(8f), dp(10f), dp(2f))
+            }
+            header.addView(logoView(paddingDp = 0f), LinearLayout.LayoutParams(dp(30f), dp(30f)))
+            val tlp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            tlp.leftMargin = dp(8f)
+            header.addView(captionText(centered = false), tlp)
+            header.addView(minBtn, LinearLayout.LayoutParams(dp(28f), dp(28f)))
+            val clp = LinearLayout.LayoutParams(dp(28f), dp(28f))
+            clp.leftMargin = dp(6f)
+            header.addView(closeBtn, clp)
+            attachDragOnly(header)
+            headerView = header
+        }
+        menu.addView(
+            headerView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        if (bannerDrawable != null) {
+            menu.addView(
+                captionText(centered = true),
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
+        // ---- Isi menu (dengan padding sendiri; banner memenuhi lebar penuh) ----
+        val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10f), dp(2f), dp(10f), dp(8f))
+        }
+        menu.addView(
+            body,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
 
         // ---- Tab ----
         val tabs = LinearLayout(context).apply {
@@ -306,7 +356,7 @@ class OverlayMenu(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
         tabsLp.topMargin = dp(8f)
-        menu.addView(tabs, tabsLp)
+        body.addView(tabs, tabsLp)
 
         // ---- Konten (bisa digulir) ----
         val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -316,10 +366,11 @@ class OverlayMenu(
             addView(list)
         }
         val (_, screenH) = screenSize()
-        val contentH = min(dp(210f), (screenH * 0.5f).toInt())
+        // Tinggi daftar menyesuaikan sisa layar (banner 90dp memakan tempat); sisanya digulir
+        val contentH = max(dp(90f), min(dp(210f), screenH - dp(235f)))
         val slp = LinearLayout.LayoutParams(dp(330f), contentH)
         slp.topMargin = dp(6f)
-        menu.addView(scroll, slp)
+        body.addView(scroll, slp)
 
         // ---- Status ----
         val statusBox = LinearLayout(context).apply {
@@ -334,13 +385,57 @@ class OverlayMenu(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
         stLp.topMargin = dp(6f)
-        menu.addView(statusBox, stLp)
+        body.addView(statusBox, stLp)
 
         menuView = menu
         refreshTabs()
         fillContent()
         return menu
     }
+
+    /** Muat gambar dari res/drawable-nodpi; null jika gagal (cadangan dipakai). */
+    private fun loadDrawable(resId: Int): Drawable? =
+        try {
+            context.resources.getDrawable(resId, null)
+        } catch (e: Throwable) {
+            null
+        }
+
+    private val ovalOutline = object : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+            outline.setOval(0, 0, view.width, view.height)
+        }
+    }
+
+    /** Sudut membulat hanya di atas: sisi bawah sengaja diperpanjang keluar view. */
+    private fun topRoundedOutline(radiusPx: Float) = object : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+            outline.setRoundRect(0, 0, view.width, view.height + radiusPx.toInt(), radiusPx)
+        }
+    }
+
+    /** Logo tengkorak FP-error404. Jika gambar gagal dimuat, kembali ke mahkota gambar-kode. */
+    private fun logoView(paddingDp: Float): View {
+        val d = loadDrawable(R.drawable.logo_fp) ?: return CrownView(context)
+        return ImageView(context).apply {
+            setImageDrawable(d)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            val pad = dp(paddingDp)
+            if (paddingDp > 0f) setPadding(pad, pad, pad, pad)
+            clipToOutline = true
+            outlineProvider = ovalOutline
+        }
+    }
+
+    private fun captionText(centered: Boolean): TextView =
+        TextView(context).apply {
+            text = "FP-error404 - BLOOD MOON EDITION"
+            setTextColor(Color.parseColor("#FF2E2E"))
+            textSize = 8f * scale
+            setTypeface(typeface, Typeface.BOLD)
+            if (centered) gravity = Gravity.CENTER
+            setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+        }
 
     private fun statusLine(parent: LinearLayout): TextView {
         val tv = TextView(context).apply {
