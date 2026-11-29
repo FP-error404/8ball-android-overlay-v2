@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
+import android.content.ContentValues
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
@@ -20,18 +22,21 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
+import android.provider.MediaStore
 import android.util.Log
 import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.Toast
 import com.poolpredictor2.geometry.ShotGeometry
 import com.poolpredictor2.ui.MenuStatus
 import com.poolpredictor2.ui.OverlayMenu
@@ -47,6 +52,17 @@ import com.poolpredictor2.vision.TargetBallDetector
 import com.poolpredictor2.vision.TargetBallPattern
 import com.poolpredictor2.vision.TargetBallResult
 import com.poolpredictor2.vision.TargetBallTracker
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -125,7 +141,19 @@ class PredictorService : Service() {
     @Volatile private var detectedTargets: TargetBallResult? = null
     private val targetBallTracker = TargetBallTracker()
     private var lastTargetTime = 0L       // hanya diakses dari thread capture
-    private var targetMissCount = 0       // hanya diakses dari thread capture
+    private var targetMissCount = 0       // thread worker target (direset dari thread capture)
+
+    // Deteksi bola target jalan di thread worker sendiri supaya tidak memblokir bola putih & stik.
+    // Frame disalin (snapshot) dulu karena Image ditutup setelah onFrame selesai.
+    private var targetExecutor: ExecutorService? = null
+    private val targetBusy = AtomicBoolean(false)
+    private var targetSnapshot: ByteBuffer? = null    // hanya disentuh thread capture saat worker tidak sibuk
+    private val trackerLock = Any()
+    @Volatile private var targetGeneration = 0        // naik saat deteksi direset; hasil lama dibuang
+    @Volatile private var targetWorkNs = 0L           // lama deteksi bola target terakhir
+
+    // ---- Simpan frame debug ----
+    @Volatile private var saveFrameRequested = false
 
     // ---- Stik / sudut bidik asli ----
     @Volatile private var detectedAim: StickState? = null
@@ -263,6 +291,13 @@ class PredictorService : Service() {
             captureThread = thread
             val handler = Handler(thread.looper)
             captureHandler = handler
+
+            targetBusy.set(false)
+            targetExecutor = Executors.newSingleThreadExecutor(object : ThreadFactory {
+                override fun newThread(r: Runnable): Thread {
+                    return Thread(r, "pp2-target").apply { isDaemon = true }
+                }
+            })
 
             lastFpsTime = System.currentTimeMillis()
             frameCount = 0
@@ -415,12 +450,19 @@ class PredictorService : Service() {
                     lastCueSeenTime = 0L
                     lastTargetTime = 0L
                     targetMissCount = 0
-                    targetBallTracker.reset()
+                    targetGeneration++
+                    synchronized(trackerLock) { targetBallTracker.reset() }
                     detectedTargets = null
                     stickMissCount = 0
                 }
 
                 if (img.width != capW || img.height != capH) return
+
+                if (saveFrameRequested) {
+                    saveFrameRequested = false
+                    val p0 = img.planes[0]
+                    saveDebugFrame(p0.buffer, img.width, img.height, p0.rowStride, p0.pixelStride)
+                }
 
                 val interval = if (tableRegion == null) {
                     Config.TABLE_DETECT_SEARCH_INTERVAL_MS
@@ -436,7 +478,6 @@ class PredictorService : Service() {
                 val plane = img.planes[0]
                 var tableNs = 0L
                 var cueNs = 0L
-                var targetNs = 0L
                 var stickNs = 0L
                 var geomNs = 0L
 
@@ -488,22 +529,13 @@ class PredictorService : Service() {
                     cueNs = SystemClock.elapsedRealtimeNanos() - cStart
 
                     if (cue != null) {
-                        if (uptime - lastTargetTime >= TARGET_DETECT_INTERVAL_MS) {
+                        if (uptime - lastTargetTime >= TARGET_DETECT_INTERVAL_MS && !targetBusy.get()) {
                             lastTargetTime = uptime
-                            val tgStart = SystemClock.elapsedRealtimeNanos()
-                            try {
-                                val rawResult = TargetBallDetector.detect(
-                                    plane.buffer, img.width, img.height,
-                                    plane.rowStride, plane.pixelStride,
-                                    table, cue
-                                )
-                                val stabilized = targetBallTracker.update(rawResult, uptime)
-                                handleTargets(stabilized)
-                            } catch (_: Exception) {
-                                val stabilized = targetBallTracker.update(null, uptime)
-                                handleTargets(if (stabilized.balls.isNotEmpty()) stabilized else null)
-                            }
-                            targetNs = SystemClock.elapsedRealtimeNanos() - tgStart
+                            submitTargetDetection(
+                                plane.buffer, img.width, img.height,
+                                plane.rowStride, plane.pixelStride,
+                                table, cue, uptime
+                            )
                         }
 
                         val sStart = SystemClock.elapsedRealtimeNanos()
@@ -602,13 +634,202 @@ class PredictorService : Service() {
                 if (tableDue || cueDue) {
                     val tCount = detectedTargets?.balls?.size ?: 0
                     val sVotes = detectedAim?.votes ?: 0
-                    logPerf(tableNs, cueNs, targetNs, stickNs, geomNs, tCount, sVotes)
+                    logPerf(tableNs, cueNs, targetWorkNs, stickNs, geomNs, tCount, sVotes)
                 }
             } finally {
                 img.close()
             }
         } catch (_: Exception) {
             // Reader bisa sudah ditutup saat resize; abaikan
+        }
+    }
+
+    /**
+     * Salin frame lalu jalankan TargetBallDetector + tracker di thread worker.
+     * Dipanggil dari thread capture hanya saat worker tidak sibuk.
+     */
+    private fun submitTargetDetection(
+        src: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        table: TableRegion,
+        cue: CueBallState,
+        uptime: Long
+    ) {
+        val exec = targetExecutor ?: return
+        val dup = src.duplicate()
+        dup.rewind()
+        val need = dup.limit()
+        val existing = targetSnapshot
+        val snap: ByteBuffer = if (existing != null && existing.capacity() >= need) {
+            existing
+        } else {
+            ByteBuffer.allocate(need).also { targetSnapshot = it }
+        }
+        snap.clear()
+        snap.put(dup)
+        snap.flip()
+
+        val gen = targetGeneration
+        val buffer: ByteBuffer = snap
+        targetBusy.set(true)
+        try {
+            exec.execute {
+                val t0 = SystemClock.elapsedRealtimeNanos()
+                try {
+                    val result: TargetBallResult? = try {
+                        val raw = TargetBallDetector.detect(
+                            buffer, width, height, rowStride, pixelStride, table, cue
+                        )
+                        synchronized(trackerLock) { targetBallTracker.update(raw, uptime) }
+                    } catch (_: Exception) {
+                        val st = synchronized(trackerLock) { targetBallTracker.update(null, uptime) }
+                        if (st.balls.isNotEmpty()) st else null
+                    }
+                    if (gen == targetGeneration) handleTargets(result)
+                } catch (_: Exception) {
+                    // abaikan; frame berikutnya mencoba lagi
+                } finally {
+                    targetWorkNs = SystemClock.elapsedRealtimeNanos() - t0
+                    targetBusy.set(false)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            targetBusy.set(false)
+        }
+    }
+
+    // ---- Simpan frame debug (mentah + anotasi) ke Galeri ----
+
+    /** Dipanggil dari menu. Menunggu 1 detik supaya menu sempat menutup dan tidak ikut tertangkap. */
+    private fun requestFrameSave() {
+        if (virtualDisplay == null) {
+            Toast.makeText(applicationContext, "Capture belum jalan", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(applicationContext, "Frame disimpan 1 detik lagi...", Toast.LENGTH_SHORT).show()
+        mainHandler.postDelayed({ saveFrameRequested = true }, 1000L)
+    }
+
+    /** Dipanggil di thread capture. Frame mentah = persis yang dibaca detektor. */
+    private fun saveDebugFrame(buf: ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int) {
+        try {
+            val pixels = IntArray(width * height)
+            var o = 0
+            for (y in 0 until height) {
+                var idx = y * rowStride
+                for (x in 0 until width) {
+                    val r = buf.get(idx).toInt() and 0xFF
+                    val g = buf.get(idx + 1).toInt() and 0xFF
+                    val b = buf.get(idx + 2).toInt() and 0xFF
+                    pixels[o++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    idx += pixelStride
+                }
+            }
+            val raw = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+            val dbg = raw.copy(Bitmap.Config.ARGB_8888, true)
+            drawDebugAnnotations(Canvas(dbg), width, height)
+
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val okRaw = saveBitmapToGallery(raw, "pp2_${stamp}_raw.png")
+            val okDbg = saveBitmapToGallery(dbg, "pp2_${stamp}_dbg.png")
+            val msg = if (okRaw && okDbg) {
+                "Frame tersimpan di Galeri (Pictures/PoolPredictor2)"
+            } else {
+                "Gagal menyimpan frame"
+            }
+            mainHandler.post { Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show() }
+        } catch (e: Exception) {
+            Log.w(Config.TAG_MISS, "SAVE_FRAME_FAIL ${e.javaClass.simpleName}")
+            mainHandler.post {
+                Toast.makeText(applicationContext, "Gagal menyimpan frame", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun drawDebugAnnotations(canvas: Canvas, width: Int, height: Int) {
+        val tablePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+            color = Color.rgb(0, 229, 255)
+        }
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+            color = Color.rgb(255, 235, 59)
+        }
+        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.rgb(255, 23, 68)
+        }
+        val cuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+            color = Color.rgb(0, 230, 118)
+        }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = (height * 0.035f).coerceAtLeast(14f)
+            setShadowLayer(3f, 1f, 1f, Color.BLACK)
+        }
+
+        val table = tableRegion
+        if (table != null) {
+            canvas.drawRect(
+                table.left * width, table.top * height,
+                table.right * width, table.bottom * height, tablePaint
+            )
+        }
+        val cue = detectedCue
+        if (cue != null) {
+            canvas.drawCircle(cue.x * width, cue.y * height, cue.radius * width, cuePaint)
+        }
+        val targets = detectedTargets
+        val count = targets?.balls?.size ?: 0
+        if (targets != null) {
+            val rPx = targets.ballRadius * width
+            for (b in targets.balls) {
+                val cx = b.position.x * width
+                val cy = b.position.y * height
+                canvas.drawCircle(cx, cy, rPx, ringPaint)
+                canvas.drawCircle(cx, cy, 2.5f, dotPaint)
+            }
+        }
+        val aim = detectedAim
+        val aimText = if (aim != null) "stik %.1f".format(aim.aimAngleDeg) else "stik: tidak terbaca"
+        val ms = targetWorkNs / 1_000_000L
+        canvas.drawText(
+            "bola=$count | $aimText | deteksi bola ${ms}ms | ${"%.0f".format(lastFps)} fps | ${width}x${height}",
+            8f, textPaint.textSize + 4f, textPaint
+        )
+    }
+
+    private fun saveBitmapToGallery(bmp: Bitmap, displayName: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PoolPredictor2")
+                }
+                val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: return false
+                val out = contentResolver.openOutputStream(uri) ?: return false
+                out.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                true
+            } else {
+                val dir = File(getExternalFilesDir(Environment.DIRECTORY_PICTURES), "PoolPredictor2")
+                dir.mkdirs()
+                FileOutputStream(File(dir, displayName)).use {
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+                }
+                true
+            }
+        } catch (e: Exception) {
+            Log.w(Config.TAG_MISS, "SAVE_FRAME_FAIL ${e.javaClass.simpleName}")
+            false
         }
     }
 
@@ -721,11 +942,14 @@ class PredictorService : Service() {
         projection?.stop(); projection = null
         captureThread?.quitSafely(); captureThread = null
         captureHandler = null
+        targetExecutor?.shutdownNow(); targetExecutor = null
+        targetSnapshot = null
+        targetGeneration++
         tableRegion = null
         detectedCue = null
         detectedTargets = null
         detectedAim = null
-        targetBallTracker.reset()
+        synchronized(trackerLock) { targetBallTracker.reset() }
     }
 
     private fun setCaptureStatus(text: String) {
@@ -821,7 +1045,8 @@ class PredictorService : Service() {
             layoutType = getOverlayLayoutType(),
             theme = themeManager.currentTheme,
             onRedraw = { overlayDirty = true },
-            onClose = { stopSelf() }
+            onClose = { stopSelf() },
+            onSaveFrame = { requestFrameSave() }
         )
         menu = m
         m.show()
@@ -1047,6 +1272,10 @@ class PredictorService : Service() {
                 return
             }
 
+            if (OverlaySettings.diagnostics) {
+                drawDiagnostics(canvas, tableBounds)
+            }
+
             // LIVE: cue marker hanya boleh muncul jika meja dan cue benar-benar terdeteksi.
             val cueState = detectedCue ?: return
             getLocationOnScreen(locOnScreen)
@@ -1107,6 +1336,27 @@ class PredictorService : Service() {
             }
 
             drawPrediction(canvas, tableBounds, effectivePrediction, targetResult.appearances)
+        }
+
+        private val diagTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 26f
+            setShadowLayer(4f, 1f, 1f, Color.BLACK)
+        }
+
+        /**
+         * Hanya teks, digambar DI ATAS meja (di luar area deteksi) supaya tidak ikut terbaca
+         * detektor, karena overlay ikut tertangkap oleh capture layar.
+         */
+        private fun drawDiagnostics(canvas: Canvas, tableBounds: ShotGeometry.TableBounds) {
+            val count = detectedTargets?.balls?.size ?: 0
+            val aim = detectedAim
+            val aimText = if (aim != null) "stik %.1f".format(aim.aimAngleDeg) else "stik ✗"
+            val ms = targetWorkNs / 1_000_000L
+            canvas.drawText(
+                "bola=$count | $aimText | deteksi bola ${ms}ms | ${"%.0f".format(lastFps)} fps",
+                tableBounds.left + 8f, tableBounds.top - 14f, diagTextPaint
+            )
         }
 
         private fun drawPrediction(
