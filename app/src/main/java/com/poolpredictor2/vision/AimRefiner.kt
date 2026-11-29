@@ -27,8 +27,9 @@ object AimRefiner {
     private const val WHITE_MIN = 180          // kanal terendah (R,G,B) minimal segini
     private const val WHITE_SPREAD = 70        // selisih kanal tertinggi - terendah maksimal segini
     private const val GAP_LIMIT = 6            // putus lebih dari ini = garis berakhir
-    private const val MIN_HITS_WITH_HINT = 60  // garis min ~60 px (skala capture) kalau ada sudut stik
-    private const val MIN_HITS_GLOBAL = 100    // lebih ketat kalau tanpa sudut stik
+    private const val MIN_HITS_WITH_HINT = 32  // garis min ~32 px (skala capture) kalau ada sudut stik
+    private const val MIN_HITS_GLOBAL = 40     // tanpa sudut stik: garis min ~40 px DAN harus unik
+    private const val UNIQUE_EXCLUDE_DEG = 6.0 // puncak lain di luar +-6 derajat dianggap pesaing
     private const val WINDOW_DEG = 3.5
     private const val FINE_STEP_DEG = 0.1
     private const val GLOBAL_STEP_DEG = 1.0
@@ -80,18 +81,26 @@ object AimRefiner {
             if (found.second < MIN_HITS_WITH_HINT) return null
             bestDeg = found.first
         } else {
-            var gDeg = 0.0
-            var gScore = 0
-            var d = -180.0
-            while (d < 180.0) {
-                val s = scoreRay(frame, cx, cy, r0, d)
-                if (s > gScore) {
-                    gScore = s
-                    gDeg = d
-                }
-                d += GLOBAL_STEP_DEG
+            val n = (360.0 / GLOBAL_STEP_DEG).roundToInt()
+            val gScores = IntArray(n)
+            var gBest = 0
+            for (i in 0 until n) {
+                gScores[i] = scoreRay(frame, cx, cy, r0, -180.0 + i * GLOBAL_STEP_DEG)
+                if (gScores[i] > gScores[gBest]) gBest = i
             }
+            val gScore = gScores[gBest]
             if (gScore < MIN_HITS_GLOBAL) return null
+
+            // Harus ada satu garis yang jelas menang; kalau ada pesaing kuat, jangan percaya.
+            var second = 0
+            for (i in 0 until n) {
+                var diff = abs(i - gBest) * GLOBAL_STEP_DEG
+                if (diff > 180.0) diff = 360.0 - diff
+                if (diff > UNIQUE_EXCLUDE_DEG && gScores[i] > second) second = gScores[i]
+            }
+            if (second * 3 > gScore) return null
+
+            val gDeg = -180.0 + gBest * GLOBAL_STEP_DEG
             val found = bestInWindow(frame, cx, cy, r0, gDeg, 1.5)
             bestDeg = found.first
         }
