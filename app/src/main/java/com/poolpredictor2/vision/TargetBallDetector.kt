@@ -1,0 +1,696 @@
+package com.poolpredictor2.vision
+
+import com.poolpredictor2.geometry.ShotGeometry
+import java.nio.ByteBuffer
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
+
+/** Warna dominan bola hasil deteksi (bukan nomor bola). */
+enum class TargetBallColor { RED, ORANGE, YELLOW, GREEN, BLUE, PURPLE, MAROON, BLACK, UNKNOWN }
+
+/** Solid / belang. UNKNOWN jika bukti putihnya tidak jelas. */
+enum class TargetBallPattern { SOLID, STRIPE, UNKNOWN }
+
+/**
+ * Tampilan sebuah bola yang benar-benar terbaca dari frame.
+ * Ini sumber visual mode LIVE (bukan Config.getBallVisualStyle).
+ *
+ * colorArgb  : warna rata-rata piksel kelas dominan di dalam bola (0xAARRGGBB, alpha 0xFF).
+ * whiteRatio : pecahan piksel putih di cincin luar bola (0,5R..0,95R), dasar penentuan Solid/Stripe.
+ */
+data class TargetBallAppearance(
+    val color: TargetBallColor,
+    val colorArgb: Int,
+    val pattern: TargetBallPattern,
+    val whiteRatio: Float,
+    val confidence: Float
+)
+
+/**
+ * Hasil deteksi bola target dalam satu frame.
+ *
+ * balls       : posisi NORMALIZED 0..1 relatif terhadap frame (x / width, y / height),
+ *               sama dengan CueBallState. number = ID internal 100 + index (BUKAN nomor bola 1-15).
+ * appearances : kunci = BallState.number (ID internal), isi = warna + Solid/Stripe/UNKNOWN.
+ * confidence  : rata-rata keyakinan semua bola (0 jika tidak ada bola).
+ * ballRadius  : radius bola relatif terhadap LEBAR frame (konvensi sama dengan CueBallState.radius).
+ */
+data class TargetBallResult(
+    val balls: List<ShotGeometry.BallState>,
+    val appearances: Map<Int, TargetBallAppearance>,
+    val confidence: Float,
+    val ballRadius: Float
+)
+
+/**
+ * Deteksi bola target (bola selain bola putih) di dalam meja yang sudah terkunci.
+ *
+ * Alur (semua piksel, tanpa OpenCV / native / thread tambahan):
+ * 1. Sampling grid STEP=2 hanya di ROI meja -> HSV (H 0-360, S 0-100, V 0-100).
+ * 2. Kain = piksel dengan hue dekat hue kain (modus hue ROI), jadi bayangan gelap di sekitar bola
+ *    tetap dianggap kain. Selain kain = foreground (bola, garis game, cincin, lubang pocket).
+ * 3. Voting lingkaran dari kontur foreground (mirip Hough dengan radius tetap): setiap titik kontur
+ *    memberi suara ke pusat sejauh ~radius bola ke arah dalam. Bola yang sebagian tertutup garis game,
+ *    stik, atau bola lain tetap dapat suara dari busur yang terlihat.
+ * 4. NMS, lalu verifikasi tiap kandidat: kepadatan dalam, sinar radial (radius + circularity),
+ *    filter pocket, zona cue ball, bukti warna (anti glare), kontras tepi (anti bayangan).
+ * 5. Klasifikasi warna HSV berbasis distribusi piksel dan Solid/Stripe dari putih di cincin luar bola.
+ *
+ * Hanya membaca buffer. Tidak mengubah CueBallState / TableRegion. Stateless, aman dipanggil
+ * dari thread capture yang sudah ada.
+ */
+object TargetBallDetector {
+
+    /** ID internal bola target = ID_BASE + index. Bukan nomor bola sungguhan. */
+    const val ID_BASE = 100
+
+    // ---- Ukuran ----
+    private const val BALL_TABLE_FRACTION = 0.0145f     // sama dengan CueBallDetector
+    private const val MIN_RADIUS_FACTOR = 0.75f
+    private const val MAX_RADIUS_FACTOR = 1.30f
+    private const val MIN_CIRCULARITY = 0.65f
+
+    // Jarak minimum antar bola. Spesifikasi awal 1,5x diameter akan membuang bola yang bersentuhan
+    // (jarak pusat = 1,0 diameter, contoh: bola 10 dan 3 di screenshot LIVE), jadi NMS memakai 0,9x
+    // diameter: hanya menghapus duplikat dari bola yang sama.
+    private const val MIN_SEPARATION_DIAMETERS = 0.90f
+
+    // ---- Filter ----
+    private const val CUE_EXCLUSION_DIAMETERS = 1.6f
+    private const val POCKET_REJECT_RADII = 1.7f         // rentang spesifikasi 1,5 - 1,8x radius bola
+
+    // ---- Sampling ----
+    private const val STEP = 2
+
+    // ---- Skala HSV (integer): H 0-359, S 0-100, V 0-100 ----
+    private const val CLOTH_HUE_TOL = 11
+    private const val CLOTH_SAT_MIN = 35
+    private const val CLOTH_VAL_MIN = 15
+
+    private const val BLACK_V_MAX = 22
+    private const val WHITE_S_MAX = 25
+    private const val WHITE_V_MIN = 72
+
+    // Kelas piksel
+    private const val C_CLOTH = 0
+    private const val C_RED = 1
+    private const val C_ORANGE = 2
+    private const val C_YELLOW = 3
+    private const val C_GREEN = 4
+    private const val C_BLUE = 5
+    private const val C_PURPLE = 6
+    private const val C_MAROON = 7
+    private const val C_BLACK = 8
+    private const val C_WHITE = 9
+    private const val C_OTHER = 10
+    private const val N_CLASSES = 11
+
+    // ---- Voting kontur ----
+    private const val VOTE_MIN_FRACTION = 0.40f          // dari total suara satu lingkaran penuh
+    private const val MAX_CONTOUR_CELLS = 30000
+    private const val MAX_FG_FRACTION = 0.45f
+    private const val MAX_CHECKS = 150
+    private const val MAX_BALLS = 15
+    private val VOTE_RADII = floatArrayOf(0.9f, 1.0f, 1.1f)
+
+    // ---- Verifikasi bentuk ----
+    private const val INNER_BOX_HALF = 0.64f             // setengah sisi kotak dalam (kali radius)
+    private const val MIN_INNER_FILL = 0.90f
+    private const val NRAYS = 16
+    private const val RAY_MAX_FACTOR = 1.5f
+    private const val MIN_FREE_RAYS = 8
+    private val RAY_COS = FloatArray(NRAYS) { cos(2.0 * PI * it / NRAYS).toFloat() }
+    private val RAY_SIN = FloatArray(NRAYS) { sin(2.0 * PI * it / NRAYS).toFloat() }
+
+    // ---- Warna dan pola ----
+    private const val BODY_RADIUS = 0.78f                // zona statistik warna (kali radius)
+    private const val DISK_RADIUS = 0.95f
+    private const val OUTER_INNER_RADIUS = 0.50f         // cincin luar untuk uji putih: 0,5R..0,95R
+    private const val COLOR_MIN_FRACTION = 0.15f         // bukti warna minimum (anti glare)
+    private const val BLACK_BODY_MIN = 0.50f
+    private const val SOLID_WHITE_MAX = 0.20f
+    private const val STRIPE_WHITE_MIN = 0.35f
+    private const val UNKNOWN_FRACTION_MAX = 0.22f       // terlalu banyak piksel tak terklasifikasi (tertutup garis/stik)
+    private const val SHADOW_STEP_MIN = 20               // selisih V cincin luar vs dalam untuk kandidat gelap
+
+    private class Scan(
+        val buf: ByteBuffer,
+        val width: Int,
+        val height: Int,
+        val rowStride: Int,
+        val pixelStride: Int,
+        val roiL: Int,
+        val roiT: Int,
+        val gw: Int,
+        val gh: Int,
+        val fg: BooleanArray,
+        val clothHue: Int,
+        val ballR: Float,
+        val rc: Float,
+        val cueX: Float,
+        val cueY: Float,
+        val pockets: FloatArray
+    )
+
+    private class Look(
+        val color: TargetBallColor,
+        val argb: Int,
+        val pattern: TargetBallPattern,
+        val whiteRatio: Float
+    )
+
+    private class Accepted(
+        val x: Float,       // piksel frame
+        val y: Float,
+        val confidence: Float,
+        val look: Look
+    )
+
+    private class Pt(val x: Float, val y: Float)
+
+    /**
+     * Cari bola target di dalam meja.
+     *
+     * @param table meja yang sudah terkunci (relatif frame 0..1)
+     * @param cue   bola putih yang sudah ada; dipakai sebagai zona pengecualian, tidak dideteksi ulang
+     */
+    fun detect(
+        buf: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        table: TableRegion,
+        cue: CueBallState
+    ): TargetBallResult {
+        val roiL = max(0, (table.left * width).toInt())
+        val roiT = max(0, (table.top * height).toInt())
+        val roiR = min(width, (table.right * width).toInt())
+        val roiB = min(height, (table.bottom * height).toInt())
+        if (width <= 0 || height <= 0 || roiR - roiL < 64 || roiB - roiT < 64) {
+            return emptyResult(0f)
+        }
+
+        val tableW = (roiR - roiL).toFloat()
+        val ballR = BALL_TABLE_FRACTION * tableW
+        val rc = ballR / STEP
+        val gw = (roiR - roiL) / STEP
+        val gh = (roiB - roiT) / STEP
+        val radiusRel = ballR / width
+        if (rc < 2.5f || gw < 16 || gh < 16) return emptyResult(radiusRel)
+
+        // ---- 1. HSV grid ROI ----
+        val cells = gw * gh
+        val hsvGrid = IntArray(cells)
+        for (gy in 0 until gh) {
+            val y = roiT + gy * STEP
+            for (gx in 0 until gw) {
+                val x = roiL + gx * STEP
+                hsvGrid[gy * gw + gx] = readHsv(buf, y * rowStride + x * pixelStride)
+            }
+        }
+
+        // ---- 2. Hue kain = modus hue (jendela +-3 derajat) ----
+        val hist = IntArray(360)
+        for (p in hsvGrid) {
+            if (p < 0) continue
+            val s = (p shr 8) and 0xFF
+            val v = p and 0xFF
+            if (s >= CLOTH_SAT_MIN && v >= CLOTH_VAL_MIN) hist[p shr 16]++
+        }
+        var clothHue = -1
+        var bestSum = 0
+        for (i in 0 until 360) {
+            var sum = 0
+            for (k in -3..3) sum += hist[(i + k + 360) % 360]
+            if (sum > bestSum) {
+                bestSum = sum
+                clothHue = i
+            }
+        }
+        if (clothHue < 0 || bestSum < cells / 4) return emptyResult(radiusRel)
+
+        // ---- Foreground = bukan kain ----
+        val fg = BooleanArray(cells)
+        var fgCount = 0
+        for (i in 0 until cells) {
+            val p = hsvGrid[i]
+            if (p < 0) continue
+            if (!isCloth(p shr 16, (p shr 8) and 0xFF, p and 0xFF, clothHue)) {
+                fg[i] = true
+                fgCount++
+            }
+        }
+        if (fgCount < 20 || fgCount > MAX_FG_FRACTION * cells) return emptyResult(radiusRel)
+
+        // ---- 3. Voting lingkaran dari kontur ----
+        val acc = IntArray(cells)
+        var contourCount = 0
+        for (y in 2 until gh - 2) {
+            for (x in 2 until gw - 2) {
+                val i = y * gw + x
+                if (!fg[i]) continue
+                if (fg[i - 1] && fg[i + 1] && fg[i - gw] && fg[i + gw]) continue
+                var nx = 0f
+                var ny = 0f
+                for (dy in -2..2) {
+                    val row = (y + dy) * gw + x
+                    for (dx in -2..2) {
+                        val sgn = if (fg[row + dx]) 1f else -1f
+                        nx += sgn * dx
+                        ny += sgn * dy
+                    }
+                }
+                val nl = hypot(nx, ny)
+                if (nl < 1e-3f) continue
+                nx /= nl
+                ny /= nl
+                contourCount++
+                for (k in VOTE_RADII) {
+                    val cx = Math.round(x + nx * k * rc)
+                    val cy = Math.round(y + ny * k * rc)
+                    if (cx in 0 until gw && cy in 0 until gh) acc[cy * gw + cx]++
+                }
+            }
+        }
+        if (contourCount < 10 || contourCount > MAX_CONTOUR_CELLS) return emptyResult(radiusRel)
+
+        val votes = IntArray(cells)
+        for (y in 1 until gh - 1) {
+            for (x in 1 until gw - 1) {
+                var s = 0
+                for (dy in -1..1) {
+                    val row = (y + dy) * gw + x
+                    s += acc[row - 1] + acc[row] + acc[row + 1]
+                }
+                votes[y * gw + x] = s
+            }
+        }
+
+        val fullVotes = VOTE_RADII.size * 2f * PI.toFloat() * rc
+        val voteMin = (VOTE_MIN_FRACTION * fullVotes).toInt()
+        val candidates = ArrayList<Int>()
+        for (i in 0 until cells) {
+            if (votes[i] >= voteMin) candidates.add(i)
+        }
+        if (candidates.isEmpty()) return emptyResult(radiusRel)
+        val order = candidates.sortedByDescending { votes[it] }
+
+        // ---- 4. NMS + verifikasi ----
+        val scan = Scan(
+            buf, width, height, rowStride, pixelStride,
+            roiL, roiT, gw, gh, fg, clothHue, ballR, rc,
+            cue.x * width, cue.y * height,
+            floatArrayOf(
+                roiL.toFloat(), roiT.toFloat(),
+                roiR.toFloat(), roiT.toFloat(),
+                roiL.toFloat(), roiB.toFloat(),
+                roiR.toFloat(), roiB.toFloat(),
+                (roiL + roiR) / 2f, roiT.toFloat(),
+                (roiL + roiR) / 2f, roiB.toFloat()
+            )
+        )
+
+        val sepCells = MIN_SEPARATION_DIAMETERS * 2f * rc
+        val rejectSepCells = 0.5f * 2f * rc
+        val acceptedGrid = ArrayList<Pt>()
+        val rejectedGrid = ArrayList<Pt>()
+        val accepted = ArrayList<Accepted>()
+        var checks = 0
+        for (idx in order) {
+            if (accepted.size >= MAX_BALLS || checks >= MAX_CHECKS) break
+            val gx = idx % gw
+            val gy = idx / gw
+            if (nearAny(acceptedGrid, gx.toFloat(), gy.toFloat(), sepCells)) continue
+            if (nearAny(rejectedGrid, gx.toFloat(), gy.toFloat(), rejectSepCells)) continue
+            checks++
+            val ball = verify(scan, gx, gy, votes[idx], fullVotes)
+            if (ball == null) {
+                rejectedGrid.add(Pt(gx.toFloat(), gy.toFloat()))
+            } else {
+                acceptedGrid.add(Pt(gx.toFloat(), gy.toFloat()))
+                accepted.add(ball)
+            }
+        }
+        if (accepted.isEmpty()) return emptyResult(radiusRel)
+
+        // ---- 5. Susun hasil: urut kiri ke kanan, ID internal 100 + index ----
+        val sorted = accepted.sortedWith(compareBy({ it.x }, { it.y }))
+        val balls = ArrayList<ShotGeometry.BallState>(sorted.size)
+        val appearances = LinkedHashMap<Int, TargetBallAppearance>()
+        var confSum = 0f
+        for (i in sorted.indices) {
+            val b = sorted[i]
+            val id = ID_BASE + i
+            balls.add(
+                ShotGeometry.BallState(
+                    number = id,
+                    position = ShotGeometry.Vec2(b.x / width, b.y / height),
+                    isPocketed = false
+                )
+            )
+            appearances[id] = TargetBallAppearance(
+                color = b.look.color,
+                colorArgb = b.look.argb,
+                pattern = b.look.pattern,
+                whiteRatio = b.look.whiteRatio,
+                confidence = b.confidence
+            )
+            confSum += b.confidence
+        }
+        return TargetBallResult(
+            balls = balls,
+            appearances = appearances,
+            confidence = confSum / sorted.size,
+            ballRadius = radiusRel
+        )
+    }
+
+    // =====================================================================================
+    // Verifikasi satu kandidat
+    // =====================================================================================
+
+    private fun verify(sc: Scan, gx: Int, gy: Int, voteCount: Int, fullVotes: Float): Accepted? {
+        val gw = sc.gw
+        val gh = sc.gh
+        val fg = sc.fg
+        val rc = sc.rc
+        val ballR = sc.ballR
+
+        // Kepadatan foreground di kotak dalam
+        val hs = max(1, Math.round(INNER_BOX_HALF * rc))
+        var fgN = 0
+        var tot = 0
+        for (y in max(0, gy - hs)..min(gh - 1, gy + hs)) {
+            for (x in max(0, gx - hs)..min(gw - 1, gx + hs)) {
+                tot++
+                if (fg[y * gw + x]) fgN++
+            }
+        }
+        if (tot == 0) return null
+        val fill = fgN.toFloat() / tot
+        if (fill < MIN_INNER_FILL) return null
+
+        // Sinar radial: jarak ke tepi (foreground -> kain). -1 = terhalang / keluar grid.
+        val hits = FloatArray(NRAYS)
+        val maxD = RAY_MAX_FACTOR * rc
+        for (k in 0 until NRAYS) {
+            val dx = RAY_COS[k]
+            val dy = RAY_SIN[k]
+            var dd = 0.5f
+            var hit = -1f
+            while (dd <= maxD) {
+                val cx = Math.round(gx + dx * dd)
+                val cy = Math.round(gy + dy * dd)
+                if (cx < 0 || cy < 0 || cx >= gw || cy >= gh) break
+                if (!fg[cy * gw + cx]) {
+                    hit = dd
+                    break
+                }
+                dd += 0.5f
+            }
+            hits[k] = hit
+        }
+        var free = 0
+        for (k in 0 until NRAYS) if (hits[k] >= 0f) free++
+        if (free < MIN_FREE_RAYS) return null
+
+        val tmp = FloatArray(free)
+        var n = 0
+        var inRange = 0
+        val minEdge = MIN_RADIUS_FACTOR * ballR
+        val maxEdge = MAX_RADIUS_FACTOR * ballR
+        for (k in 0 until NRAYS) {
+            val h = hits[k]
+            if (h < 0f) continue
+            tmp[n++] = h
+            val px = h * STEP
+            if (px >= minEdge && px <= maxEdge) inRange++
+        }
+        tmp.sort()
+        val radiusPx = tmp[free / 2] * STEP
+        if (radiusPx < minEdge || radiusPx > maxEdge) return null
+        val circularity = inRange.toFloat() / free
+        if (circularity < MIN_CIRCULARITY) return null
+
+        // Haluskan pusat dari pasangan sinar berlawanan (k dan k + NRAYS/2).
+        // Pusat sebenarnya bergeser s dari kandidat: s.d_k = (h_{k+8} - h_k) / 2.
+        var sx = 0f
+        var sy = 0f
+        var pairs = 0
+        val half = NRAYS / 2
+        for (k in 0 until half) {
+            val h1 = hits[k]
+            val h2 = hits[k + half]
+            if (h1 < 0f || h2 < 0f) continue
+            val m = (h2 - h1) / 2f
+            sx += m * RAY_COS[k]
+            sy += m * RAY_SIN[k]
+            pairs++
+        }
+        if (pairs >= 3) {
+            sx *= 2f / pairs
+            sy *= 2f / pairs
+            val len = hypot(sx, sy)
+            val cap = 0.5f * rc
+            if (len > cap) {
+                sx *= cap / len
+                sy *= cap / len
+            }
+        } else {
+            sx = 0f
+            sy = 0f
+        }
+        val cxp = sc.roiL + (gx + sx) * STEP
+        val cyp = sc.roiT + (gy + sy) * STEP
+
+        // Filter pocket (4 sudut + 2 tengah sisi)
+        val pocketR = POCKET_REJECT_RADII * ballR
+        var i = 0
+        while (i < sc.pockets.size) {
+            if (hypot(cxp - sc.pockets[i], cyp - sc.pockets[i + 1]) < pocketR) return null
+            i += 2
+        }
+
+        // Zona pengecualian cue ball
+        if (hypot(cxp - sc.cueX, cyp - sc.cueY) < CUE_EXCLUSION_DIAMETERS * 2f * ballR) return null
+
+        // Warna dan pola
+        val look = analyzeLook(sc, cxp, cyp) ?: return null
+
+        val voteFrac = min(1f, voteCount / fullVotes)
+        val fillN = ((fill - MIN_INNER_FILL) / (1f - MIN_INNER_FILL)).coerceIn(0f, 1f)
+        val conf = (0.5f * voteFrac + 0.3f * circularity + 0.2f * fillN).coerceIn(0f, 1f)
+        return Accepted(cxp, cyp, conf, look)
+    }
+
+    // =====================================================================================
+    // Warna dan pola dari distribusi piksel
+    // =====================================================================================
+
+    private fun analyzeLook(sc: Scan, cxp: Float, cyp: Float): Look? {
+        val ballR = sc.ballR
+        val ix = Math.round(cxp)
+        val iy = Math.round(cyp)
+        val ringOuter = 1.35f * ballR
+        val ri = Math.ceil(ringOuter.toDouble()).toInt()
+        if (ix - ri < 0 || iy - ri < 0 || ix + ri >= sc.width || iy + ri >= sc.height) return null
+
+        val limit = sc.buf.limit()
+        val bodyR2 = (BODY_RADIUS * ballR) * (BODY_RADIUS * ballR)
+        val diskR2 = (DISK_RADIUS * ballR) * (DISK_RADIUS * ballR)
+        val outerIn2 = (OUTER_INNER_RADIUS * ballR) * (OUTER_INNER_RADIUS * ballR)
+        val ringIn2 = (1.15f * ballR) * (1.15f * ballR)
+        val ringOut2 = ringOuter * ringOuter
+
+        val counts = IntArray(N_CLASSES)
+        val sumR = IntArray(N_CLASSES)
+        val sumG = IntArray(N_CLASSES)
+        val sumB = IntArray(N_CLASSES)
+        var bodyTotal = 0
+        var bodyVSum = 0L
+        var outerTotal = 0
+        var outerWhite = 0
+        var ringTotal = 0
+        var ringVSum = 0L
+
+        for (dy in -ri..ri) {
+            for (dx in -ri..ri) {
+                val d2 = (dx * dx + dy * dy).toFloat()
+                if (d2 > ringOut2) continue
+                val idx = (iy + dy) * sc.rowStride + (ix + dx) * sc.pixelStride
+                if (idx < 0 || idx + 2 >= limit) continue
+                val r = sc.buf.get(idx).toInt() and 0xFF
+                val g = sc.buf.get(idx + 1).toInt() and 0xFF
+                val b = sc.buf.get(idx + 2).toInt() and 0xFF
+                val p = packHsv(r, g, b)
+                val h = p shr 16
+                val s = (p shr 8) and 0xFF
+                val v = p and 0xFF
+
+                if (d2 >= ringIn2) {
+                    ringTotal++
+                    ringVSum += v
+                    continue
+                }
+                if (d2 > diskR2) continue
+
+                val cls = classify(h, s, v, sc.clothHue)
+                if (d2 >= outerIn2) {
+                    outerTotal++
+                    if (cls == C_WHITE) outerWhite++
+                }
+                if (d2 <= bodyR2) {
+                    bodyTotal++
+                    bodyVSum += v
+                    counts[cls]++
+                    sumR[cls] += r
+                    sumG[cls] += g
+                    sumB[cls] += b
+                }
+            }
+        }
+        if (bodyTotal < 20) return null
+        val bodyF = bodyTotal.toFloat()
+
+        // Warna dominan
+        var colorCls = -1
+        if (counts[C_BLACK] / bodyF >= BLACK_BODY_MIN) {
+            colorCls = C_BLACK
+        } else {
+            var bestCount = 0
+            for (c in C_RED..C_MAROON) {
+                if (counts[c] > bestCount) {
+                    bestCount = counts[c]
+                    colorCls = c
+                }
+            }
+            // Tidak ada bukti warna bola (mis. glare / putih saja): bukan bola.
+            if (colorCls < 0 || bestCount / bodyF < COLOR_MIN_FRACTION) return null
+        }
+
+        // Bayangan / area gelap: bola hitam harus punya tepi yang jelas terhadap kain di sekitarnya.
+        if (colorCls == C_BLACK) {
+            if (ringTotal < 10) return null
+            val bodyMeanV = bodyVSum.toFloat() / bodyTotal
+            val ringMeanV = ringVSum.toFloat() / ringTotal
+            if (ringMeanV - bodyMeanV < SHADOW_STEP_MIN) return null
+        }
+
+        val n = counts[colorCls]
+        val argb = (0xFF shl 24) or
+            ((sumR[colorCls] / n) shl 16) or
+            ((sumG[colorCls] / n) shl 8) or
+            (sumB[colorCls] / n)
+
+        // Solid vs Stripe: putih di cincin luar (nomor bola ada di tengah, jadi tidak ikut terhitung)
+        val whiteRatio = if (outerTotal > 0) outerWhite.toFloat() / outerTotal else 0f
+        val otherF = counts[C_OTHER] / bodyF
+        val pattern = when {
+            colorCls != C_BLACK && otherF > UNKNOWN_FRACTION_MAX -> TargetBallPattern.UNKNOWN
+            whiteRatio >= STRIPE_WHITE_MIN -> TargetBallPattern.STRIPE
+            whiteRatio <= SOLID_WHITE_MAX -> TargetBallPattern.SOLID
+            else -> TargetBallPattern.UNKNOWN
+        }
+
+        return Look(toColor(colorCls), argb, pattern, whiteRatio)
+    }
+
+    // =====================================================================================
+    // Util
+    // =====================================================================================
+
+    private fun toColor(cls: Int): TargetBallColor = when (cls) {
+        C_RED -> TargetBallColor.RED
+        C_ORANGE -> TargetBallColor.ORANGE
+        C_YELLOW -> TargetBallColor.YELLOW
+        C_GREEN -> TargetBallColor.GREEN
+        C_BLUE -> TargetBallColor.BLUE
+        C_PURPLE -> TargetBallColor.PURPLE
+        C_MAROON -> TargetBallColor.MAROON
+        C_BLACK -> TargetBallColor.BLACK
+        else -> TargetBallColor.UNKNOWN
+    }
+
+    /**
+     * Klasifikasi satu piksel (H 0-359, S 0-100, V 0-100).
+     * Merah vs maroon dibedakan lewat Value: merah V > 45, maroon V 10-45.
+     */
+    private fun classify(h: Int, s: Int, v: Int, clothHue: Int): Int {
+        if (isCloth(h, s, v, clothHue)) return C_CLOTH
+        if (v <= BLACK_V_MAX) return C_BLACK
+        if (s <= WHITE_S_MAX && v >= WHITE_V_MIN) return C_WHITE
+        if (h <= 12 || h >= 345) {
+            if (s >= 45 && v > 45) return C_RED
+            if (s >= 30 && v in 10..45) return C_MAROON
+            return C_OTHER
+        }
+        if (h in 13..38 && s >= 45 && v >= 30) return C_ORANGE
+        if (h in 39..65 && s >= 40 && v >= 35) return C_YELLOW
+        if (h in 70..165 && s >= 35 && v >= 20) return C_GREEN
+        if (h in 190..250 && s >= 40 && v >= 20) return C_BLUE
+        if (h in 255..300 && s >= 35 && v >= 20) return C_PURPLE
+        return C_OTHER
+    }
+
+    private fun isCloth(h: Int, s: Int, v: Int, clothHue: Int): Boolean {
+        return hueDist(h, clothHue) <= CLOTH_HUE_TOL && s >= CLOTH_SAT_MIN && v >= CLOTH_VAL_MIN
+    }
+
+    private fun hueDist(a: Int, b: Int): Int {
+        val d = abs(a - b)
+        return if (d > 180) 360 - d else d
+    }
+
+    private fun readHsv(buf: ByteBuffer, idx: Int): Int {
+        if (idx < 0 || idx + 2 >= buf.limit()) return -1
+        val r = buf.get(idx).toInt() and 0xFF
+        val g = buf.get(idx + 1).toInt() and 0xFF
+        val b = buf.get(idx + 2).toInt() and 0xFF
+        return packHsv(r, g, b)
+    }
+
+    /** Kemas HSV integer: (H shl 16) or (S shl 8) or V. Selalu >= 0. */
+    private fun packHsv(r: Int, g: Int, b: Int): Int {
+        val mx = max(r, max(g, b))
+        val mn = min(r, min(g, b))
+        val d = mx - mn
+        val v = mx * 100 / 255
+        val s = if (mx == 0) 0 else d * 100 / mx
+        var h = 0
+        if (d != 0) {
+            h = when (mx) {
+                r -> (g - b) * 60 / d
+                g -> 120 + (b - r) * 60 / d
+                else -> 240 + (r - g) * 60 / d
+            }
+            if (h < 0) h += 360
+            if (h >= 360) h -= 360
+        }
+        return (h shl 16) or (s shl 8) or v
+    }
+
+    private fun nearAny(list: List<Pt>, x: Float, y: Float, minDist: Float): Boolean {
+        val m2 = minDist * minDist
+        for (p in list) {
+            val dx = p.x - x
+            val dy = p.y - y
+            if (dx * dx + dy * dy < m2) return true
+        }
+        return false
+    }
+
+    private fun emptyResult(radiusRel: Float): TargetBallResult {
+        return TargetBallResult(
+            balls = emptyList(),
+            appearances = emptyMap(),
+            confidence = 0f,
+            ballRadius = radiusRel
+        )
+    }
+}
