@@ -24,6 +24,10 @@ import com.poolpredictor2.vision.StickDetector
 import com.poolpredictor2.vision.StickState
 import com.poolpredictor2.vision.TableDetector
 import com.poolpredictor2.vision.TableRegion
+import com.poolpredictor2.vision.TargetBallAppearance
+import com.poolpredictor2.vision.TargetBallDetector
+import com.poolpredictor2.vision.TargetBallPattern
+import com.poolpredictor2.vision.TargetBallResult
 import android.util.DisplayMetrics
 import android.content.Context
 import android.content.Intent
@@ -54,11 +58,11 @@ import kotlin.math.PI
  * - Khusus Android (WindowManager overlay), terpisah dari Project 1 (PC).
  * - Hanya menggambar 2 garis:
  *   1. Cue Ball -> Ghost Ball (Putih)
- *   2. Target Ball -> Pocket (Warna sesuai bola 1-15, termasuk efek strip untuk 9-15)
+ *   2. Target Ball -> Pocket (Warna sesuai bola LIVE dari TargetBallDetector, termasuk efek strip)
  * - No Auto Play (tidak ada injeksi sentuhan otomatis).
  * - Panjang garis dinamis mengikuti Cue Power.
  * - Garis ter-clip ketat di dalam area meja.
- * - Menggunakan MOCK DATA sementara (offset game di Config.kt masih kosong).
+ * - LIVE memakai TargetBallDetector. MOCK hanya untuk tes offline.
  */
 class PredictorService : Service() {
 
@@ -101,6 +105,11 @@ class PredictorService : Service() {
     private var cueMissCount = 0          // hanya diakses dari thread capture
     private var lastCueTime = 0L          // hanya diakses dari thread capture
     private var lastCueSeenTime = 0L      // terakhir bola putih benar-benar terlihat (thread capture)
+
+    // ---- Deteksi bola target (LIVE) ----
+    @Volatile private var detectedTargets: TargetBallResult? = null
+    private var lastTargetTime = 0L       // hanya diakses dari thread capture
+    private var targetMissCount = 0       // hanya diakses dari thread capture
 
     // ---- Stik / sudut bidik asli ----
     @Volatile private var detectedAim: StickState? = null
@@ -320,6 +329,7 @@ class PredictorService : Service() {
         // Posisi meja lama tidak berlaku lagi untuk orientasi/rotasi baru
         tableRegion = null
         detectedCue = null
+        detectedTargets = null
         detectedAim = null
         resetDetectionRequested = true
         overlayDirty = true
@@ -364,6 +374,9 @@ class PredictorService : Service() {
                     cueMissCount = 0
                     lastCueTime = 0L
                     lastCueSeenTime = 0L
+                    lastTargetTime = 0L
+                    targetMissCount = 0
+                    detectedTargets = null
                     stickMissCount = 0
                 }
 
@@ -427,8 +440,23 @@ class PredictorService : Service() {
                     }
                     handleCue(cue)
 
-                    // Stik dicari hanya jika bola putih ditemukan (garis stik melewati bola putih)
+                    // Bola target dicari hanya jika bola putih valid, di blok yang sama dengan StickDetector.
+                    // Throttle 120ms biar gak ngejar tiap frame kayak cue.
                     if (cue != null) {
+                        if (uptime - lastTargetTime >= TARGET_DETECT_INTERVAL_MS) {
+                            lastTargetTime = uptime
+                            try {
+                                val targetResult = TargetBallDetector.detect(
+                                    plane.buffer, img.width, img.height,
+                                    plane.rowStride, plane.pixelStride,
+                                    table, cue
+                                )
+                                handleTargets(targetResult)
+                            } catch (e: Exception) {
+                                handleTargets(null)
+                            }
+                        }
+
                         val stick = StickDetector.detect(
                             plane.buffer, img.width, img.height,
                             plane.rowStride, plane.pixelStride,
@@ -441,6 +469,7 @@ class PredictorService : Service() {
                         )
                         handleStick(stick)
                     } else {
+                        handleTargets(null)
                         handleStick(null)
                     }
                 }
@@ -508,6 +537,21 @@ class PredictorService : Service() {
         }
     }
 
+    /** Thread capture. Bola target mengikuti deteksi terbaru; kosong setelah beberapa kali miss. */
+    private fun handleTargets(result: TargetBallResult?) {
+        if (result != null && result.balls.isNotEmpty()) {
+            targetMissCount = 0
+            detectedTargets = result
+            overlayDirty = true
+        } else {
+            targetMissCount++
+            if (targetMissCount >= Config.CUE_MISS_LIMIT && detectedTargets != null) {
+                detectedTargets = null
+                overlayDirty = true
+            }
+        }
+    }
+
     /** Thread capture. Sudut dihaluskan sedikit; kembali ke slider manual jika stik tidak terlihat. */
     private fun handleStick(stick: StickState?) {
         if (stick != null) {
@@ -552,6 +596,7 @@ class PredictorService : Service() {
         captureHandler = null
         tableRegion = null
         detectedCue = null
+        detectedTargets = null
         detectedAim = null
     }
 
@@ -694,6 +739,13 @@ class PredictorService : Service() {
             strokeCap = Paint.Cap.BUTT
             color = Color.WHITE
             pathEffect = DashPathEffect(floatArrayOf(18f, 18f), 0f)
+        }
+
+        private val targetDarkOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 9f
+            strokeCap = Paint.Cap.ROUND
+            color = Color.WHITE
         }
 
         private val ghostBallPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -875,7 +927,7 @@ class PredictorService : Service() {
                     cuePower = mockCuePower
                 )
 
-                drawPrediction(canvas, tableBounds, prediction)
+                drawPrediction(canvas, tableBounds, prediction, null)
                 return
             }
 
@@ -896,17 +948,41 @@ class PredictorService : Service() {
                 cueMarkerPaint
             )
 
-            // LIVE tidak memiliki target-ball detector. Jangan panggil ShotGeometry,
-            // jangan masukkan mockObjectBalls, dan jangan gambar ghost/cue/target line.
-            // Sudut LIVE juga tidak boleh fallback ke mockAimAngleDeg.
+            // LIVE sekarang pake TargetBallDetector. Jangan fallback ke mock.
             val effectiveAngleDeg = detectedAim?.aimAngleDeg ?: return
             if (!effectiveAngleDeg.isFinite()) return
+            val targetResult = detectedTargets ?: return
+            if (targetResult.balls.isEmpty()) return
+
+            // Ubah posisi normalized 0-1 (frame) ke piksel overlay, sama kayak cue di atas.
+            val liveObjectBalls = targetResult.balls.map { b ->
+                ShotGeometry.BallState(
+                    number = b.number,
+                    position = ShotGeometry.Vec2(
+                        b.position.x * rw - locOnScreen[0],
+                        b.position.y * rh - locOnScreen[1]
+                    ),
+                    isPocketed = b.isPocketed
+                )
+            }
+            val angleRad = (effectiveAngleDeg * PI / 180.0).toFloat()
+            val prediction = ShotGeometry.calculateShot(
+                cueBall = liveCueBall,
+                objectBalls = liveObjectBalls,
+                pockets = pockets,
+                tableBounds = tableBounds,
+                ballRadius = ballRadius,
+                aimAngleRad = angleRad,
+                cuePower = mockCuePower
+            )
+            drawPrediction(canvas, tableBounds, prediction, targetResult.appearances)
         }
 
         private fun drawPrediction(
             canvas: Canvas,
             tableBounds: ShotGeometry.TableBounds,
-            prediction: ShotGeometry.ShotPredictionResult
+            prediction: ShotGeometry.ShotPredictionResult,
+            appearances: Map<Int, TargetBallAppearance>? = null
         ) {
             canvas.save()
             canvas.clipRect(
@@ -942,25 +1018,61 @@ class PredictorService : Service() {
             val targetNum = prediction.targetBallNumber
             val targetLine = prediction.targetLine
             if (OverlaySettings.ghostBall && targetNum != null && targetLine != null) {
-                val ballStyle = Config.getBallVisualStyle(targetNum)
-                targetSolidPaint.color = Color.parseColor(ballStyle.colorHex)
-
-                canvas.drawLine(
-                    targetLine.start.x,
-                    targetLine.start.y,
-                    targetLine.end.x,
-                    targetLine.end.y,
-                    targetSolidPaint
-                )
-
-                if (ballStyle.isStripe) {
+                val appearance = appearances?.get(targetNum)
+                if (appearance != null) {
+                    // LIVE: warna dari deteksi asli, bukan dari Config. ID 100+ gak ada di Config.
+                    val targetColor = appearance.colorArgb
+                    val r = Color.red(targetColor)
+                    val g = Color.green(targetColor)
+                    val b = Color.blue(targetColor)
+                    val isDark = (r + g + b) < 120
+                    if (isDark) {
+                        // Bola 8 hitam: kasih outline putih tipis biar keliatan di kain biru.
+                        canvas.drawLine(
+                            targetLine.start.x,
+                            targetLine.start.y,
+                            targetLine.end.x,
+                            targetLine.end.y,
+                            targetDarkOutlinePaint
+                        )
+                    }
+                    targetSolidPaint.color = targetColor
                     canvas.drawLine(
                         targetLine.start.x,
                         targetLine.start.y,
                         targetLine.end.x,
                         targetLine.end.y,
-                        targetStripeOverlayPaint
+                        targetSolidPaint
                     )
+                    if (appearance.pattern == TargetBallPattern.STRIPE) {
+                        canvas.drawLine(
+                            targetLine.start.x,
+                            targetLine.start.y,
+                            targetLine.end.x,
+                            targetLine.end.y,
+                            targetStripeOverlayPaint
+                        )
+                    }
+                } else {
+                    // MOCK: fallback ke Config, nomor 1-15 asli.
+                    val ballStyle = Config.getBallVisualStyle(targetNum)
+                    targetSolidPaint.color = Color.parseColor(ballStyle.colorHex)
+                    canvas.drawLine(
+                        targetLine.start.x,
+                        targetLine.start.y,
+                        targetLine.end.x,
+                        targetLine.end.y,
+                        targetSolidPaint
+                    )
+                    if (ballStyle.isStripe) {
+                        canvas.drawLine(
+                            targetLine.start.x,
+                            targetLine.start.y,
+                            targetLine.end.x,
+                            targetLine.end.y,
+                            targetStripeOverlayPaint
+                        )
+                    }
                 }
             }
 
@@ -981,6 +1093,7 @@ class PredictorService : Service() {
 
     companion object {
         private const val COORD_LOG_TAG = "PP2_COORD"
+        private const val TARGET_DETECT_INTERVAL_MS = 120L
 
         const val EXTRA_RESULT_CODE = "capture_result_code"
         const val EXTRA_RESULT_DATA = "capture_result_data"
