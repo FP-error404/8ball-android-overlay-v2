@@ -35,7 +35,9 @@ data class TargetBallAppearance(
  * Hasil deteksi bola target dalam satu frame.
  *
  * balls       : posisi NORMALIZED 0..1 relatif terhadap frame (x / width, y / height),
- *               sama dengan CueBallState. number = ID internal 100 + index (BUKAN nomor bola 1-15).
+ *               sama dengan CueBallState. number = ID internal 100 + index pada hasil
+ *               detector mentah (BUKAN nomor bola 1-15). TargetBallTracker mengganti ID
+ *               tersebut dengan ID track yang persisten saat masuk ke pipeline LIVE.
  * appearances : kunci = BallState.number (ID internal), isi = warna + Solid/Stripe/UNKNOWN.
  * confidence  : rata-rata keyakinan semua bola (0 jika tidak ada bola).
  * ballRadius  : radius bola relatif terhadap LEBAR frame (konvensi sama dengan CueBallState.radius).
