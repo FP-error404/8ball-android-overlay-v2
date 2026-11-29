@@ -162,6 +162,14 @@ class PredictorService : Service() {
     // alasan terakhir garis target ada/tidak ada (untuk Mode Diagnostik)
     @Volatile private var lastGeomNote = ""
 
+    // ---- Pengunci garis: jangan bergoyang kalau pemain tidak menyentuh apa-apa ----
+    private var lastLineMs = 0L                    // kapan sudut terakhir terbaca dari garis putih game
+    private val aimDeadbandLineDeg = 0.4f          // selisih sudut (garis putih) di bawah ini = diam
+    private val aimDeadbandStickDeg = 1.6f         // selisih sudut (hanya stik, kurang akurat) di bawah ini = diam
+    private val aimStickOnlyIgnoreDeg = 3.0f       // hanya-stik diabaikan kalau garis putih baru terbaca
+    private val aimLineHoldMs = 1500L
+    private val cueDeadbandPx = 1.5f               // geser bola putih di bawah ini (px capture) = diam
+
     // ---- Stik / sudut bidik asli ----
     @Volatile private var detectedAim: StickState? = null
     private var stickMissCount = 0        // hanya diakses dari thread capture
@@ -571,7 +579,7 @@ class PredictorService : Service() {
                         } else {
                             stick
                         }
-                        handleStick(finalStick)
+                        handleStick(finalStick, refinedAngle != null)
                         stickNs = SystemClock.elapsedRealtimeNanos() - sStart
 
                         val aim = detectedAim
@@ -738,7 +746,6 @@ class PredictorService : Service() {
             Toast.makeText(applicationContext, "Capture belum jalan", Toast.LENGTH_SHORT).show()
             return
         }
-        Toast.makeText(applicationContext, "Frame disimpan 1 detik lagi...", Toast.LENGTH_SHORT).show()
         mainHandler.postDelayed({ saveFrameRequested = true }, 1000L)
     }
 
@@ -907,7 +914,15 @@ class PredictorService : Service() {
     private fun handleCue(cue: CueBallState?) {
         if (cue != null) {
             cueMissCount = 0
-            detectedCue = cue
+            val prevCue = detectedCue
+            val w = capW.coerceAtLeast(1)
+            val h = capH.coerceAtLeast(1)
+            val still = prevCue != null &&
+                kotlin.math.hypot(
+                    ((cue.x - prevCue.x) * w).toDouble(),
+                    ((cue.y - prevCue.y) * h).toDouble()
+                ) < cueDeadbandPx
+            detectedCue = if (still && prevCue != null) prevCue else cue
             overlayDirty = true
             mainHandler.post { refreshStatus() }
         } else {
@@ -934,24 +949,36 @@ class PredictorService : Service() {
         }
     }
 
-    private fun handleStick(stick: StickState?) {
+    private fun handleStick(stick: StickState?, fromLine: Boolean = false) {
         if (stick != null) {
             stickMissCount = 0
+            val now = SystemClock.uptimeMillis()
+            if (fromLine) lastLineMs = now
             val prev = detectedAim
-            val angle = if (prev != null) {
-                var delta = stick.aimAngleDeg - prev.aimAngleDeg
+            val measured = stick.aimAngleDeg
+            val angle: Float = if (prev == null) {
+                measured
+            } else {
+                var delta = measured - prev.aimAngleDeg
                 while (delta > 180f) delta -= 360f
                 while (delta < -180f) delta += 360f
-                if (kotlin.math.abs(delta) < 15f) {
-                    var a = prev.aimAngleDeg + OverlaySettings.aimSpeed * delta
-                    while (a > 180f) a -= 360f
-                    while (a <= -180f) a += 360f
-                    a
-                } else {
-                    stick.aimAngleDeg
+                val absDelta = kotlin.math.abs(delta)
+                val lineIsFresh = now - lastLineMs < aimLineHoldMs
+                when {
+                    // Hanya stik (kurang akurat) padahal garis putih baru saja terbaca: abaikan selisih kecil
+                    !fromLine && lineIsFresh && absDelta < aimStickOnlyIgnoreDeg -> prev.aimAngleDeg
+                    // Tidak ada gerakan berarti: kunci sudut supaya garis tidak bergoyang
+                    absDelta < (if (fromLine) aimDeadbandLineDeg else aimDeadbandStickDeg) -> prev.aimAngleDeg
+                    // Garis putih akurat: langsung ikuti
+                    fromLine -> measured
+                    absDelta < 15f -> {
+                        var a = prev.aimAngleDeg + OverlaySettings.aimSpeed * delta
+                        while (a > 180f) a -= 360f
+                        while (a <= -180f) a += 360f
+                        a
+                    }
+                    else -> measured
                 }
-            } else {
-                stick.aimAngleDeg
             }
             detectedAim = StickState(angle, stick.votes)
             overlayDirty = true
@@ -1412,17 +1439,9 @@ class PredictorService : Service() {
                 tableBounds.bottom
             )
 
-            if (OverlaySettings.longGuideline) {
-                prediction.cueLine?.let { line ->
-                    canvas.drawLine(
-                        line.start.x,
-                        line.start.y,
-                        line.end.x,
-                        line.end.y,
-                        cueLinePaint
-                    )
-                }
-            }
+            // Garis cue overlay SENGAJA tidak digambar. Game sudah punya garis putih sendiri, dan
+            // overlay ikut tertangkap capture: garis kita menumpuk di atas garis game sehingga
+            // AimRefiner tidak lagi melihat garis putih dan sudutnya jatuh kembali ke sudut stik.
 
             if (OverlaySettings.ghostBall) {
                 prediction.ghostBallCenter?.let { ghost ->
