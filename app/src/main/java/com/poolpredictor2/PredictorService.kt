@@ -4,17 +4,35 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.PixelFormat as GfxPixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
 import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
+import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import com.poolpredictor2.geometry.ShotGeometry
 import com.poolpredictor2.ui.MenuStatus
 import com.poolpredictor2.ui.OverlayMenu
 import com.poolpredictor2.ui.OverlaySettings
@@ -28,28 +46,11 @@ import com.poolpredictor2.vision.TargetBallAppearance
 import com.poolpredictor2.vision.TargetBallDetector
 import com.poolpredictor2.vision.TargetBallPattern
 import com.poolpredictor2.vision.TargetBallResult
-import android.util.DisplayMetrics
-import android.content.Context
-import android.content.Intent
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.DashPathEffect
-import android.graphics.Paint
-import android.graphics.PixelFormat
-import android.os.Build
-import android.os.Handler
-import android.os.IBinder
-import android.os.Looper
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
-import android.view.WindowManager
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.SeekBar
-import android.widget.TextView
-import com.poolpredictor2.geometry.ShotGeometry
+import com.poolpredictor2.vision.TargetBallTracker
 import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
 
 /**
  * Android Overlay Service untuk 8ball-android-overlay-v2.
@@ -60,19 +61,33 @@ import kotlin.math.PI
  *   1. Cue Ball -> Ghost Ball (Putih)
  *   2. Target Ball -> Pocket (Warna sesuai bola LIVE dari TargetBallDetector, termasuk efek strip)
  * - No Auto Play (tidak ada injeksi sentuhan otomatis).
- * - Panjang garis dinamis mengikuti Cue Power.
+ * - Panjang garis dinamis mengikuti Cue Power (OverlaySettings.cuePower).
  * - Garis ter-clip ketat di dalam area meja.
- * - LIVE memakai TargetBallDetector. MOCK hanya untuk tes offline.
+ * - LIVE memakai TargetBallDetector + TargetBallTracker, tanpa bola MOCK dan tanpa fallback manual angle.
  */
 class PredictorService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var themeManager: ThemeManager
     private lateinit var overlayCanvasView: TrajectoryOverlayView
+    private lateinit var themePrefs: SharedPreferences
     private var menu: OverlayMenu? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isRunning = false
+
+    private val themePrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+        if (key != Config.KEY_THEME_ID || !isRunning) return@OnSharedPreferenceChangeListener
+        val selected = prefs.getString(Config.KEY_THEME_ID, Config.DEFAULT_THEME_ID)
+            ?: Config.DEFAULT_THEME_ID
+        mainHandler.post {
+            if (!isRunning) return@post
+            if (themeManager.switchTheme(selected)) {
+                menu?.destroy()
+                setupMenu()
+            }
+        }
+    }
 
     // ---- Screen capture (MediaProjection) ----
     private var projection: MediaProjection? = null
@@ -106,8 +121,9 @@ class PredictorService : Service() {
     private var lastCueTime = 0L          // hanya diakses dari thread capture
     private var lastCueSeenTime = 0L      // terakhir bola putih benar-benar terlihat (thread capture)
 
-    // ---- Deteksi bola target (LIVE) ----
+    // ---- Deteksi bola target (LIVE + Tracker) ----
     @Volatile private var detectedTargets: TargetBallResult? = null
+    private val targetBallTracker = TargetBallTracker()
     private var lastTargetTime = 0L       // hanya diakses dari thread capture
     private var targetMissCount = 0       // hanya diakses dari thread capture
 
@@ -118,14 +134,6 @@ class PredictorService : Service() {
     // ---- Render on-demand ----
     @Volatile private var overlayDirty = true
     private var lastDrawTime = 0L
-
-    // Sudut manual & power sekarang dikendalikan dari menu (OverlaySettings)
-    private var mockAimAngleDeg: Float
-        get() = OverlaySettings.manualAngleDeg
-        set(v) { OverlaySettings.manualAngleDeg = v }
-    private var mockCuePower: Float
-        get() = OverlaySettings.cuePower
-        set(v) { OverlaySettings.cuePower = v }
 
     private val renderLoop = object : Runnable {
         override fun run() {
@@ -144,6 +152,9 @@ class PredictorService : Service() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         themeManager = ThemeManager(this)
+        themePrefs = getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE)
+        themePrefs.registerOnSharedPreferenceChangeListener(themePrefsListener)
+        applySavedThemeFromPrefs()
 
         setupTrajectoryOverlay()
         setupMenu()
@@ -155,6 +166,7 @@ class PredictorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        applySavedThemeFromPrefs()
         val code = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
             intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -170,6 +182,13 @@ class PredictorService : Service() {
         startAsForeground()
         startCapture(code, data)
         return START_NOT_STICKY
+    }
+
+    private fun applySavedThemeFromPrefs() {
+        val prefs = getSharedPreferences(Config.PREFS_NAME, Context.MODE_PRIVATE)
+        val savedTheme = prefs.getString(Config.KEY_THEME_ID, Config.DEFAULT_THEME_ID)
+            ?: Config.DEFAULT_THEME_ID
+        themeManager.switchTheme(savedTheme)
     }
 
     private fun startAsForeground() {
@@ -232,7 +251,6 @@ class PredictorService : Service() {
                 }
             }, mainHandler)
 
-            // Ukuran diambil dari layar NYATA saat ini (bukan dari orientasi Launcher)
             val dm = readDisplayInfo()
             realW = dm.widthPixels
             realH = dm.heightPixels
@@ -258,7 +276,6 @@ class PredictorService : Service() {
                 reader.surface, null, handler
             )
 
-            // Pantau perubahan rotasi/ukuran layar supaya frame selalu mengikuti orientasi aktif
             val dispMgr = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
             displayManager = dispMgr
             val listener = object : DisplayManager.DisplayListener {
@@ -278,11 +295,6 @@ class PredictorService : Service() {
         }
     }
 
-    /**
-     * Dipanggil di main thread saat layar berubah. Memeriksa ukuran DAN rotasi nyata:
-     * rotasi 180 derajat tidak mengubah lebar/tinggi tetapi membalik isi frame,
-     * jadi deteksi tetap harus diulang.
-     */
     private fun onDisplayMaybeChanged() {
         val vd = virtualDisplay ?: return
         val handler = captureHandler ?: return
@@ -326,7 +338,6 @@ class PredictorService : Service() {
             logCaptureCoordinates()
         }
 
-        // Posisi meja lama tidak berlaku lagi untuk orientasi/rotasi baru
         tableRegion = null
         detectedCue = null
         detectedTargets = null
@@ -350,6 +361,34 @@ class PredictorService : Service() {
                 "overlayX=${if (::overlayCanvasView.isInitialized) overlayCanvasView.lastLoggedX else 0} " +
                 "overlayY=${if (::overlayCanvasView.isInitialized) overlayCanvasView.lastLoggedY else 0}"
         )
+    }
+
+    private fun logPerf(
+        tableNs: Long,
+        cueNs: Long,
+        targetNs: Long,
+        stickNs: Long,
+        geomNs: Long,
+        targetCount: Int,
+        stickVotes: Int
+    ) {
+        val tMs = tableNs / 1_000_000L
+        val cMs = cueNs / 1_000_000L
+        val tgMs = targetNs / 1_000_000L
+        val sMs = stickNs / 1_000_000L
+        val gMs = geomNs / 1_000_000L
+        Log.d(
+            Config.TAG_PERF,
+            "Table=${tMs}ms Cue=${cMs}ms Target=${tgMs}ms Stick=${sMs}ms Geometry=${gMs}ms"
+        )
+        Log.d(
+            Config.TAG_PERF,
+            "TargetCount=$targetCount StickVotes=$stickVotes"
+        )
+    }
+
+    private fun logMiss(reason: String) {
+        Log.d(Config.TAG_MISS, reason)
     }
 
     /** Dipanggil di thread capture untuk setiap frame. */
@@ -376,12 +415,11 @@ class PredictorService : Service() {
                     lastCueSeenTime = 0L
                     lastTargetTime = 0L
                     targetMissCount = 0
+                    targetBallTracker.reset()
                     detectedTargets = null
                     stickMissCount = 0
                 }
 
-                // Frame sisa dari ukuran lama (sesaat setelah resize) dilewati.
-                // Ukuran diambil dari frame itu sendiri, bukan diasumsikan.
                 if (img.width != capW || img.height != capH) return
 
                 val interval = if (tableRegion == null) {
@@ -396,15 +434,22 @@ class PredictorService : Service() {
                 if (!tableDue && !cueDue) return
 
                 val plane = img.planes[0]
+                var tableNs = 0L
+                var cueNs = 0L
+                var targetNs = 0L
+                var stickNs = 0L
+                var geomNs = 0L
+
                 if (tableDue) {
                     lastDetectTime = uptime
+                    val tStart = SystemClock.elapsedRealtimeNanos()
                     val region = TableDetector.detect(
                         plane.buffer, img.width, img.height, plane.rowStride, plane.pixelStride
                     )
                     handleDetection(region)
+                    tableNs = SystemClock.elapsedRealtimeNanos() - tStart
                 }
 
-                // Bola putih dicari hanya di dalam meja yang sudah terkunci
                 val table = tableRegion
                 if (cueDue && table != null) {
                     lastCueTime = uptime
@@ -414,8 +459,9 @@ class PredictorService : Service() {
                     val tb = (table.bottom * img.height).toInt()
                     val lastCue = detectedCue
                     var cue: CueBallState? = null
+
+                    val cStart = SystemClock.elapsedRealtimeNanos()
                     if (lastCue != null) {
-                        // Lacak dari posisi terakhir (tahan cincin/garis bidik game di atas bola)
                         val tracked = CueBallDetector.track(
                             plane.buffer, img.width, img.height,
                             plane.rowStride, plane.pixelStride,
@@ -427,7 +473,7 @@ class PredictorService : Service() {
                         } else if (tracked.occupied &&
                             uptime - lastCueSeenTime < Config.CUE_HOLD_MS
                         ) {
-                            cue = lastCue   // tertutup total tapi posisi lama masih terisi: tahan
+                            cue = lastCue
                         }
                     }
                     if (cue == null) {
@@ -439,24 +485,28 @@ class PredictorService : Service() {
                         if (cue != null) lastCueSeenTime = uptime
                     }
                     handleCue(cue)
+                    cueNs = SystemClock.elapsedRealtimeNanos() - cStart
 
-                    // Bola target dicari hanya jika bola putih valid, di blok yang sama dengan StickDetector.
-                    // Throttle 120ms biar gak ngejar tiap frame kayak cue.
                     if (cue != null) {
                         if (uptime - lastTargetTime >= TARGET_DETECT_INTERVAL_MS) {
                             lastTargetTime = uptime
+                            val tgStart = SystemClock.elapsedRealtimeNanos()
                             try {
-                                val targetResult = TargetBallDetector.detect(
+                                val rawResult = TargetBallDetector.detect(
                                     plane.buffer, img.width, img.height,
                                     plane.rowStride, plane.pixelStride,
                                     table, cue
                                 )
-                                handleTargets(targetResult)
-                            } catch (e: Exception) {
-                                handleTargets(null)
+                                val stabilized = targetBallTracker.update(rawResult, uptime)
+                                handleTargets(stabilized)
+                            } catch (_: Exception) {
+                                val stabilized = targetBallTracker.update(null, uptime)
+                                handleTargets(if (stabilized.balls.isNotEmpty()) stabilized else null)
                             }
+                            targetNs = SystemClock.elapsedRealtimeNanos() - tgStart
                         }
 
+                        val sStart = SystemClock.elapsedRealtimeNanos()
                         val stick = StickDetector.detect(
                             plane.buffer, img.width, img.height,
                             plane.rowStride, plane.pixelStride,
@@ -468,15 +518,96 @@ class PredictorService : Service() {
                             (table.bottom * img.height).toInt()
                         )
                         handleStick(stick)
+                        stickNs = SystemClock.elapsedRealtimeNanos() - sStart
+
+                        val aim = detectedAim
+                        val targets = detectedTargets
+                        if (!Config.USE_MOCK_DATA && aim != null && targets != null && targets.balls.isNotEmpty()) {
+                            val gStart = SystemClock.elapsedRealtimeNanos()
+                            val rw = realW
+                            val rh = realH
+                            if (rw > 0 && rh > 0) {
+                                val bounds = ShotGeometry.TableBounds(
+                                    left = table.left * rw,
+                                    top = table.top * rh,
+                                    right = table.right * rw,
+                                    bottom = table.bottom * rh
+                                )
+                                val ballRadius = (bounds.height * 0.032f).coerceAtLeast(14f)
+                                val midX = (bounds.left + bounds.right) * 0.5f
+                                val pockets = listOf(
+                                    ShotGeometry.Vec2(bounds.left, bounds.top),
+                                    ShotGeometry.Vec2(midX, bounds.top),
+                                    ShotGeometry.Vec2(bounds.right, bounds.top),
+                                    ShotGeometry.Vec2(bounds.left, bounds.bottom),
+                                    ShotGeometry.Vec2(midX, bounds.bottom),
+                                    ShotGeometry.Vec2(bounds.right, bounds.bottom)
+                                )
+                                val cueBall = ShotGeometry.BallState(
+                                    number = 0,
+                                    position = ShotGeometry.Vec2(cue.x * rw, cue.y * rh)
+                                )
+                                val objBalls = targets.balls.map { b ->
+                                    ShotGeometry.BallState(
+                                        number = b.number,
+                                        position = ShotGeometry.Vec2(b.position.x * rw, b.position.y * rh),
+                                        isPocketed = b.isPocketed
+                                    )
+                                }
+                                val angleRad = (aim.aimAngleDeg * PI / 180.0).toFloat()
+                                val pred = ShotGeometry.calculateShot(
+                                    cueBall = cueBall,
+                                    objectBalls = objBalls,
+                                    pockets = pockets,
+                                    tableBounds = bounds,
+                                    ballRadius = ballRadius,
+                                    aimAngleRad = angleRad,
+                                    cuePower = OverlaySettings.cuePower
+                                )
+                                if (pred.targetBallNumber == null) {
+                                    logMiss("TARGET_MISS")
+                                } else if (pred.targetLine == null) {
+                                    val maxEnergyDist = bounds.diagonal * 1.35f *
+                                        (OverlaySettings.cuePower.coerceIn(0.05f, 1.0f).let { p ->
+                                            p * p * 0.85f + p * 0.15f
+                                        })
+                                    val hitBall = objBalls.firstOrNull { it.number == pred.targetBallNumber }
+                                    val hitDist = if (hitBall != null) {
+                                        hypot(
+                                            (hitBall.position.x - cueBall.position.x).toDouble(),
+                                            (hitBall.position.y - cueBall.position.y).toDouble()
+                                        ).toFloat()
+                                    } else {
+                                        Float.MAX_VALUE
+                                    }
+                                    if (maxEnergyDist <= hitDist) {
+                                        logMiss("POWER_SHORT")
+                                    } else {
+                                        logMiss("NO_POCKET")
+                                    }
+                                }
+                            }
+                            geomNs = SystemClock.elapsedRealtimeNanos() - gStart
+                        } else if (!Config.USE_MOCK_DATA) {
+                            if (aim == null) logMiss("STICK_MISS")
+                            if (targets == null || targets.balls.isEmpty()) logMiss("TARGET_MISS")
+                        }
                     } else {
                         handleTargets(null)
                         handleStick(null)
+                        if (!Config.USE_MOCK_DATA) logMiss("CUE_MISS")
                     }
+                }
+
+                if (tableDue || cueDue) {
+                    val tCount = detectedTargets?.balls?.size ?: 0
+                    val sVotes = detectedAim?.votes ?: 0
+                    logPerf(tableNs, cueNs, targetNs, stickNs, geomNs, tCount, sVotes)
                 }
             } finally {
                 img.close()
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             // Reader bisa sudah ditutup saat resize; abaikan
         }
     }
@@ -489,7 +620,6 @@ class PredictorService : Service() {
             kotlin.math.abs(a.bottom - b.bottom) <= tol
     }
 
-    /** Thread capture. Meja baru dikunci setelah dua deteksi berturut-turut yang sama. */
     private fun handleDetection(region: TableRegion?) {
         if (region == null) {
             pendingRegion = null
@@ -520,7 +650,6 @@ class PredictorService : Service() {
         }
     }
 
-    /** Thread capture. Bola putih mengikuti deteksi terbaru; dilepas setelah beberapa kali tidak ditemukan. */
     private fun handleCue(cue: CueBallState?) {
         if (cue != null) {
             cueMissCount = 0
@@ -537,7 +666,6 @@ class PredictorService : Service() {
         }
     }
 
-    /** Thread capture. Bola target mengikuti deteksi terbaru; kosong setelah beberapa kali miss. */
     private fun handleTargets(result: TargetBallResult?) {
         if (result != null && result.balls.isNotEmpty()) {
             targetMissCount = 0
@@ -545,14 +673,13 @@ class PredictorService : Service() {
             overlayDirty = true
         } else {
             targetMissCount++
-            if (targetMissCount >= Config.CUE_MISS_LIMIT && detectedTargets != null) {
+            if (targetMissCount >= Config.TARGET_MISS_LIMIT && detectedTargets != null) {
                 detectedTargets = null
                 overlayDirty = true
             }
         }
     }
 
-    /** Thread capture. Sudut dihaluskan sedikit; kembali ke slider manual jika stik tidak terlihat. */
     private fun handleStick(stick: StickState?) {
         if (stick != null) {
             stickMissCount = 0
@@ -598,13 +725,13 @@ class PredictorService : Service() {
         detectedCue = null
         detectedTargets = null
         detectedAim = null
+        targetBallTracker.reset()
     }
 
     private fun setCaptureStatus(text: String) {
         menu?.setCaptureMessage(text)
     }
 
-    /** Main thread. Mengirim ringkasan status ke menu dan HUD mini. */
     private fun refreshStatus() {
         val capturing = virtualDisplay != null
         val table = tableRegion
@@ -628,7 +755,7 @@ class PredictorService : Service() {
         }
         val angleText = when {
             capturing && cue != null && aim != null -> "%.1f° (stik)".format(aim.aimAngleDeg)
-            capturing && cue != null -> "manual"
+            capturing && cue != null -> "stik?"
             else -> "-"
         }
 
@@ -656,6 +783,9 @@ class PredictorService : Service() {
         }
         menu?.destroy()
         menu = null
+        if (::themePrefs.isInitialized) {
+            themePrefs.unregisterOnSharedPreferenceChangeListener(themePrefsListener)
+        }
         super.onDestroy()
     }
 
@@ -679,8 +809,6 @@ class PredictorService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            // Android 12+ memblokir sentuhan ke aplikasi di bawah overlay yang
-            // alpha jendelanya > 0.8. Harus <= 0.8 supaya sentuhan tembus.
             alpha = 0.8f
         }
         windowManager.addView(overlayCanvasView, params)
@@ -701,23 +829,12 @@ class PredictorService : Service() {
 
     private inner class TrajectoryOverlayView(context: Context) : FrameLayout(context) {
 
-        private val tableBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 4f
-        }
-
         private val locOnScreen = IntArray(2)
 
         private val cueMarkerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 3f
             color = Color.rgb(0, 230, 118)
-        }
-
-        private val pocketMarkerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 3f
-            color = Color.YELLOW
         }
 
         private val cueLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -833,8 +950,8 @@ class PredictorService : Service() {
             if (OverlaySettings.overlayHidden) return
 
             val mockMode = Config.USE_MOCK_DATA
+            val currentPower = OverlaySettings.cuePower.coerceIn(0.05f, 1.0f)
 
-            // MOCK memakai seluruh geometri simulasi. LIVE hanya memakai hasil deteksi.
             val region = tableRegion
             val rw = realW
             val rh = realH
@@ -880,7 +997,6 @@ class PredictorService : Service() {
             )
 
             if (mockMode) {
-                // Semua data simulasi dibuat dan digunakan hanya dalam cabang MOCK.
                 val mockCueBall = ShotGeometry.BallState(
                     number = 0,
                     position = ShotGeometry.Vec2(
@@ -916,7 +1032,7 @@ class PredictorService : Service() {
                 mockObjectBalls.forEach { drawMockBall(canvas, it, ballRadius) }
                 canvas.drawText("MOCK", 24f, 42f, mockLabelPaint)
 
-                val angleRad = (mockAimAngleDeg * PI / 180.0).toFloat()
+                val angleRad = (OverlaySettings.manualAngleDeg * PI / 180.0).toFloat()
                 val prediction = ShotGeometry.calculateShot(
                     cueBall = mockCueBall,
                     objectBalls = mockObjectBalls,
@@ -924,7 +1040,7 @@ class PredictorService : Service() {
                     tableBounds = tableBounds,
                     ballRadius = ballRadius,
                     aimAngleRad = angleRad,
-                    cuePower = mockCuePower
+                    cuePower = currentPower
                 )
 
                 drawPrediction(canvas, tableBounds, prediction, null)
@@ -948,13 +1064,12 @@ class PredictorService : Service() {
                 cueMarkerPaint
             )
 
-            // LIVE sekarang pake TargetBallDetector. Jangan fallback ke mock.
+            // LIVE: tidak ada fallback ke manual angle atau MOCK. Jika tidak ada target, hanya ring hijau cue.
             val effectiveAngleDeg = detectedAim?.aimAngleDeg ?: return
             if (!effectiveAngleDeg.isFinite()) return
             val targetResult = detectedTargets ?: return
             if (targetResult.balls.isEmpty()) return
 
-            // Ubah posisi normalized 0-1 (frame) ke piksel overlay, sama kayak cue di atas.
             val liveObjectBalls = targetResult.balls.map { b ->
                 ShotGeometry.BallState(
                     number = b.number,
@@ -973,9 +1088,25 @@ class PredictorService : Service() {
                 tableBounds = tableBounds,
                 ballRadius = ballRadius,
                 aimAngleRad = angleRad,
-                cuePower = mockCuePower
+                cuePower = currentPower
             )
-            drawPrediction(canvas, tableBounds, prediction, targetResult.appearances)
+
+            // Pastikan kalau power kecil (maxEnergyDistance <= closestHitDist), tetap tampil garis pendek
+            val maxEnergyDistance = tableBounds.diagonal * 1.35f *
+                (currentPower * currentPower * 0.85f + currentPower * 0.15f)
+            val aimDir = ShotGeometry.Vec2(cos(angleRad), sin(angleRad)).normalized()
+            val shortEnd = ShotGeometry.Vec2(
+                liveCueBall.position.x + aimDir.x * maxEnergyDistance,
+                liveCueBall.position.y + aimDir.y * maxEnergyDistance
+            )
+            val fallbackShortCue = ShotGeometry.clipLineToBounds(liveCueBall.position, shortEnd, tableBounds)
+            val effectivePrediction = if (prediction.cueLine != null) {
+                prediction
+            } else {
+                prediction.copy(cueLine = fallbackShortCue)
+            }
+
+            drawPrediction(canvas, tableBounds, effectivePrediction, targetResult.appearances)
         }
 
         private fun drawPrediction(
@@ -1020,14 +1151,12 @@ class PredictorService : Service() {
             if (OverlaySettings.ghostBall && targetNum != null && targetLine != null) {
                 val appearance = appearances?.get(targetNum)
                 if (appearance != null) {
-                    // LIVE: warna dari deteksi asli, bukan dari Config. ID 100+ gak ada di Config.
                     val targetColor = appearance.colorArgb
                     val r = Color.red(targetColor)
                     val g = Color.green(targetColor)
                     val b = Color.blue(targetColor)
                     val isDark = (r + g + b) < 120
                     if (isDark) {
-                        // Bola 8 hitam: kasih outline putih tipis biar keliatan di kain biru.
                         canvas.drawLine(
                             targetLine.start.x,
                             targetLine.start.y,
@@ -1054,7 +1183,6 @@ class PredictorService : Service() {
                         )
                     }
                 } else {
-                    // MOCK: fallback ke Config, nomor 1-15 asli.
                     val ballStyle = Config.getBallVisualStyle(targetNum)
                     targetSolidPaint.color = Color.parseColor(ballStyle.colorHex)
                     canvas.drawLine(

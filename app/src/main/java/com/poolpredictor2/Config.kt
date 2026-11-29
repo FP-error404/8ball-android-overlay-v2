@@ -49,12 +49,27 @@ object Config {
     const val CUE_DETECT_INTERVAL_MS = 100L
     const val CUE_MISS_LIMIT = 6
 
-    // Bola putih tertutup cincin/garis bidik game: posisi terakhir ditahan selama ini
-    // (selama posisi lama masih terisi). Bola yang sudah pindah dilepas seketika.
-    const val CUE_HOLD_MS = 10000L
+    // Bola putih tertutup cincin/garis bidik game: posisi terakhir ditahan selama ini (800ms)
+    const val CUE_HOLD_MS = 800L
+
+    // Bola target: jumlah gagal berturut-turut sebelum hasil target dilepas
+    const val TARGET_MISS_LIMIT = 3
+
+    // Temporal tracker bola target: tahan maksimal 3 frame / 250ms sebelum benar-benar hilang
+    const val TARGET_TRACK_HOLD_FRAMES = 3
+    const val TARGET_TRACK_HOLD_MS = 250L
 
     // Stik: jumlah gagal berturut-turut sebelum sudut kembali ke slider manual
     const val STICK_MISS_LIMIT = 5
+
+    // SharedPreferences tema
+    const val PREFS_NAME = "pool_predictor2_prefs"
+    const val KEY_THEME_ID = "theme_id"
+    const val DEFAULT_THEME_ID = "blood_moon"
+
+    // Tag log performa & alasan garis hilang
+    const val TAG_PERF = "PP2_PERF"
+    const val TAG_MISS = "PP2_MISS"
 
     /**
      * Placeholder offset memori game (Android arm64-v8a).
