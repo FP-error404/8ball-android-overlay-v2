@@ -41,6 +41,7 @@ import com.poolpredictor2.geometry.ShotGeometry
 import com.poolpredictor2.ui.MenuStatus
 import com.poolpredictor2.ui.OverlayMenu
 import com.poolpredictor2.ui.OverlaySettings
+import com.poolpredictor2.vision.AimRefiner
 import com.poolpredictor2.vision.CueBallDetector
 import com.poolpredictor2.vision.CueBallState
 import com.poolpredictor2.vision.StickDetector
@@ -154,6 +155,9 @@ class PredictorService : Service() {
 
     // ---- Simpan frame debug ----
     @Volatile private var saveFrameRequested = false
+
+    // true kalau sudut bidik terakhir diperhalus dari garis putih panduan game (AimRefiner)
+    @Volatile private var aimFromLine = false
 
     // ---- Stik / sudut bidik asli ----
     @Volatile private var detectedAim: StickState? = null
@@ -549,7 +553,22 @@ class PredictorService : Service() {
                             (table.right * img.width).toInt(),
                             (table.bottom * img.height).toInt()
                         )
-                        handleStick(stick)
+                        // Sudut stik meleset +-1,5 derajat; perhalus pakai garis putih panduan game.
+                        val refinedAngle = AimRefiner.refine(
+                            plane.buffer, img.width, img.height,
+                            plane.rowStride, plane.pixelStride,
+                            cue.x * img.width,
+                            cue.y * img.height,
+                            cue.radius * img.width,
+                            stick?.aimAngleDeg
+                        )
+                        aimFromLine = refinedAngle != null
+                        val finalStick: StickState? = if (refinedAngle != null) {
+                            stick?.copy(aimAngleDeg = refinedAngle) ?: StickState(refinedAngle, 0)
+                        } else {
+                            stick
+                        }
+                        handleStick(finalStick)
                         stickNs = SystemClock.elapsedRealtimeNanos() - sStart
 
                         val aim = detectedAim
@@ -798,7 +817,11 @@ class PredictorService : Service() {
             }
         }
         val aim = detectedAim
-        val aimText = if (aim != null) "stik %.1f".format(aim.aimAngleDeg) else "stik: tidak terbaca"
+        val aimText = if (aim != null) {
+            "stik %.1f".format(aim.aimAngleDeg) + (if (aimFromLine) " (garis)" else "")
+        } else {
+            "stik: tidak terbaca"
+        }
         val ms = targetWorkNs / 1_000_000L
         canvas.drawText(
             "bola=$count | $aimText | deteksi bola ${ms}ms | ${"%.0f".format(lastFps)} fps | ${width}x${height}",
@@ -1062,11 +1085,12 @@ class PredictorService : Service() {
             color = Color.rgb(0, 230, 118)
         }
 
+        // BUKAN putih: overlay ikut tertangkap capture, dan AimRefiner mencari garis putih bawaan game.
         private val cueLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 5f
             strokeCap = Paint.Cap.ROUND
-            color = Color.WHITE
+            color = Color.rgb(120, 205, 255)
         }
 
         private val targetSolidPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1351,7 +1375,11 @@ class PredictorService : Service() {
         private fun drawDiagnostics(canvas: Canvas, tableBounds: ShotGeometry.TableBounds) {
             val count = detectedTargets?.balls?.size ?: 0
             val aim = detectedAim
-            val aimText = if (aim != null) "stik %.1f".format(aim.aimAngleDeg) else "stik ✗"
+            val aimText = if (aim != null) {
+                "stik %.1f".format(aim.aimAngleDeg) + (if (aimFromLine) " (garis)" else "")
+            } else {
+                "stik ✗"
+            }
             val ms = targetWorkNs / 1_000_000L
             canvas.drawText(
                 "bola=$count | $aimText | deteksi bola ${ms}ms | ${"%.0f".format(lastFps)} fps",
