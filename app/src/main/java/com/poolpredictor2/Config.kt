@@ -15,6 +15,9 @@ object Config {
     // Mode operasi saat ini: true = gunakan data simulasi untuk validasi visual & geometri
     const val USE_MOCK_DATA = true
 
+    // Logging koordinat untuk audit mapping capture -> overlay.
+    const val LOG_COORDINATES = true
+
     // Batas maksimal garis yang digambar: hanya Cue -> Ghost Ball dan Target -> Pocket
     const val MAX_TRAJECTORY_LINES = 2
 
