@@ -57,7 +57,8 @@ class OverlayMenu(
     private val layoutType: Int,
     private val theme: ThemeManager.OverlayTheme,
     private val onRedraw: () -> Unit,
-    private val onClose: () -> Unit
+    private val onClose: () -> Unit,
+    private val onSaveFrame: () -> Unit = {}
 ) {
 
     private val handler = Handler(Looper.getMainLooper())
@@ -82,10 +83,10 @@ class OverlayMenu(
     private var statusLine2: TextView? = null
     private var statusLine3: TextView? = null
 
-    private val disabledColor = Color.parseColor("#665A5F")
-    private val offTrack = Color.parseColor("#4A3E43")
-    private val okGreen = Color.parseColor("#2EE66B")
-    private val warnYellow = Color.parseColor("#FFC107")
+    private val disabledColor get() = theme.textDisabled
+    private val offTrack get() = theme.trackOff
+    private val okGreen get() = theme.success
+    private val warnYellow get() = theme.warning
 
     private val collapseRunnable = Runnable { if (expanded) collapse() }
 
@@ -426,7 +427,7 @@ class OverlayMenu(
     private fun captionText(centered: Boolean): TextView =
         TextView(context).apply {
             text = "FP-error404 - BLOOD MOON EDITION"
-            setTextColor(Color.parseColor("#FF2E2E"))
+            setTextColor(theme.danger)
             textSize = 8f * scale
             setTypeface(typeface, Typeface.BOLD)
             if (centered) gravity = Gravity.CENTER
@@ -518,6 +519,15 @@ class OverlayMenu(
                     OverlaySettings.autoCollapse) {
                     OverlaySettings.autoCollapse = it
                 })
+                list.addView(toggleRow("Mode Diagnostik", "Jumlah bola, status stik & waktu deteksi di atas meja",
+                    OverlaySettings.diagnostics) {
+                    OverlaySettings.diagnostics = it; onRedraw()
+                })
+                list.addView(actionRow("Simpan Frame", "Frame mentah + anotasi deteksi ke Galeri (1 detik setelah ditekan)",
+                    "SIMPAN") {
+                    collapse()
+                    onSaveFrame()
+                })
                 list.addView(sliderRow("Skala Overlay", "Ukuran bubble & menu", 80, 130,
                     (OverlaySettings.overlayScale * 100).toInt(), { "$it%" }, {
                         OverlaySettings.overlayScale = it / 100f
@@ -561,6 +571,23 @@ class OverlayMenu(
         row.addView(titleBlock(title, subtitle, false),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(SwitchView(context, checked, onChange))
+        return row
+    }
+
+    private fun actionRow(title: String, subtitle: String, label: String, onClick: () -> Unit): View {
+        val row = rowContainer()
+        row.addView(titleBlock(title, subtitle, false),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(TextView(context).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 10f * scale
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+            background = rounded(blend(theme.background, theme.highlight, 0.55f), 8f, theme.highlight, 1f)
+            setOnClickListener { onClick() }
+        })
         return row
     }
 
