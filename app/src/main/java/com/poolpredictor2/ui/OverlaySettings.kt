@@ -19,4 +19,5 @@ object OverlaySettings {
     @Volatile var overlayHidden = false    // sembunyikan gambar overlay (deteksi tetap jalan)
     @Volatile var autoCollapse = true      // menu menutup sendiri saat tidak disentuh
     @Volatile var overlayScale = 1.0f      // 0.8 .. 1.3, skala bubble dan menu
+    @Volatile var diagnostics = false      // baris diagnostik (jumlah bola, stik, waktu deteksi) di atas meja
 }
