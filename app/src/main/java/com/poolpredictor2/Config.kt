@@ -13,7 +13,8 @@ object Config {
     const val PLATFORM = "ANDROID_ONLY"
 
     // Mode operasi saat ini: true = gunakan data simulasi untuk validasi visual & geometri
-    const val USE_MOCK_DATA = true
+    // false = LIVE, cuma pake hasil deteksi asli, gak ada garis kalo target detector belum ada
+    const val USE_MOCK_DATA = false
 
     // Logging koordinat untuk audit mapping capture -> overlay.
     const val LOG_COORDINATES = true
