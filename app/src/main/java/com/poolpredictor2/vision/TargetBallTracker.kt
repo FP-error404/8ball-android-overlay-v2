@@ -79,8 +79,16 @@ class TargetBallTracker {
             }
 
             if (bestTrack != null) {
-                bestTrack.x = ball.position.x
-                bestTrack.y = ball.position.y
+                // Deadband: getaran deteksi yang kecil tidak boleh menggeser bola, kalau tidak
+                // arah garis target ikut bergoyang walau tidak ada yang disentuh.
+                val moved = hypot(
+                    (ball.position.x - bestTrack.x).toDouble(),
+                    (ball.position.y - bestTrack.y).toDouble()
+                ).toFloat()
+                if (moved > 0.25f * r) {
+                    bestTrack.x = ball.position.x
+                    bestTrack.y = ball.position.y
+                }
                 bestTrack.radius = r
                 bestTrack.appearance = app ?: bestTrack.appearance
                 bestTrack.isPocketed = ball.isPocketed
