@@ -906,7 +906,7 @@ class PredictorService : Service() {
         private fun drawPrediction(
             canvas: Canvas,
             tableBounds: ShotGeometry.TableBounds,
-            prediction: ShotGeometry.Prediction
+            prediction: ShotGeometry.ShotPredictionResult
         ) {
             canvas.save()
             canvas.clipRect(
