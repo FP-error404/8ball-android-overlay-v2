@@ -159,6 +159,9 @@ class PredictorService : Service() {
     // true kalau sudut bidik terakhir diperhalus dari garis putih panduan game (AimRefiner)
     @Volatile private var aimFromLine = false
 
+    // alasan terakhir garis target ada/tidak ada (untuk Mode Diagnostik)
+    @Volatile private var lastGeomNote = ""
+
     // ---- Stik / sudut bidik asli ----
     @Volatile private var detectedAim: StickState? = null
     private var stickMissCount = 0        // hanya diakses dari thread capture
@@ -616,6 +619,7 @@ class PredictorService : Service() {
                                     cuePower = OverlaySettings.cuePower
                                 )
                                 if (pred.targetBallNumber == null) {
+                                    lastGeomNote = "tak kena bola"
                                     logMiss("TARGET_MISS")
                                 } else if (pred.targetLine == null) {
                                     val maxEnergyDist = bounds.diagonal * 1.35f *
@@ -632,20 +636,26 @@ class PredictorService : Service() {
                                         Float.MAX_VALUE
                                     }
                                     if (maxEnergyDist <= hitDist) {
+                                        lastGeomNote = "power kurang"
                                         logMiss("POWER_SHORT")
                                     } else {
+                                        lastGeomNote = "tak ada lubang"
                                         logMiss("NO_POCKET")
                                     }
+                                } else {
+                                    lastGeomNote = "ok"
                                 }
                             }
                             geomNs = SystemClock.elapsedRealtimeNanos() - gStart
                         } else if (!Config.USE_MOCK_DATA) {
+                            lastGeomNote = if (aim == null) "arah bidik tak terbaca" else "bola target tak terbaca"
                             if (aim == null) logMiss("STICK_MISS")
                             if (targets == null || targets.balls.isEmpty()) logMiss("TARGET_MISS")
                         }
                     } else {
                         handleTargets(null)
                         handleStick(null)
+                        lastGeomNote = "bola putih tak terbaca"
                         if (!Config.USE_MOCK_DATA) logMiss("CUE_MISS")
                     }
                 }
@@ -824,7 +834,7 @@ class PredictorService : Service() {
         }
         val ms = targetWorkNs / 1_000_000L
         canvas.drawText(
-            "bola=$count | $aimText | deteksi bola ${ms}ms | ${"%.0f".format(lastFps)} fps | ${width}x${height}",
+            "bola=$count | $aimText | garis: $lastGeomNote | deteksi bola ${ms}ms | ${"%.0f".format(lastFps)} fps | ${width}x${height}",
             8f, textPaint.textSize + 4f, textPaint
         )
     }
@@ -1001,7 +1011,8 @@ class PredictorService : Service() {
             else -> "✓ (${(cue.x * realW).toInt()}, ${(cue.y * realH).toInt()})"
         }
         val angleText = when {
-            capturing && cue != null && aim != null -> "%.1f° (stik)".format(aim.aimAngleDeg)
+            capturing && cue != null && aim != null ->
+                "%.1f° (%s)".format(aim.aimAngleDeg, if (aimFromLine) "garis" else "stik")
             capturing && cue != null -> "stik?"
             else -> "-"
         }
@@ -1382,7 +1393,7 @@ class PredictorService : Service() {
             }
             val ms = targetWorkNs / 1_000_000L
             canvas.drawText(
-                "bola=$count | $aimText | deteksi bola ${ms}ms | ${"%.0f".format(lastFps)} fps",
+                "bola=$count | $aimText | garis: $lastGeomNote | deteksi bola ${ms}ms | ${"%.0f".format(lastFps)} fps",
                 tableBounds.left + 8f, tableBounds.top - 14f, diagTextPaint
             )
         }
