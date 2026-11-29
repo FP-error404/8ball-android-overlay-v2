@@ -13,6 +13,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.Log
 import android.view.Display
 import com.poolpredictor2.ui.MenuStatus
 import com.poolpredictor2.ui.OverlayMenu
@@ -229,6 +230,7 @@ class PredictorService : Service() {
             lastRotation = currentRotation()
             capW = scaledEven(realW)
             capH = scaledEven(realH)
+            logCaptureCoordinates()
 
             val thread = HandlerThread("pp2-capture").also { it.start() }
             captureThread = thread
@@ -280,11 +282,14 @@ class PredictorService : Service() {
         val newW = scaledEven(dm.widthPixels)
         val newH = scaledEven(dm.heightPixels)
 
+        val oldRealW = realW
+        val oldRealH = realH
         realW = dm.widthPixels
         realH = dm.heightPixels
 
         val rotationChanged = rot != lastRotation
         val sizeChanged = newW != capW || newH != capH
+        val realSizeChanged = realW != oldRealW || realH != oldRealH
         lastRotation = rot
         if (!rotationChanged && !sizeChanged) {
             overlayDirty = true
@@ -308,6 +313,10 @@ class PredictorService : Service() {
             oldReader?.close()
         }
 
+        if (sizeChanged || realSizeChanged) {
+            logCaptureCoordinates()
+        }
+
         // Posisi meja lama tidak berlaku lagi untuk orientasi/rotasi baru
         tableRegion = null
         detectedCue = null
@@ -315,6 +324,22 @@ class PredictorService : Service() {
         resetDetectionRequested = true
         overlayDirty = true
         refreshStatus()
+    }
+
+    private fun logCaptureCoordinates() {
+        if (!Config.LOG_COORDINATES) return
+        Log.d(
+            COORD_LOG_TAG,
+            "CAPTURE realW=$realW realH=$realH capW=$capW capH=$capH scale=${Config.CAPTURE_SCALE}"
+        )
+        Log.d(
+            COORD_LOG_TAG,
+            "MAPPING displayW=$realW displayH=$realH captureW=$capW captureH=$capH " +
+                "overlayW=${if (::overlayCanvasView.isInitialized) overlayCanvasView.width else 0} " +
+                "overlayH=${if (::overlayCanvasView.isInitialized) overlayCanvasView.height else 0} " +
+                "overlayX=${if (::overlayCanvasView.isInitialized) overlayCanvasView.lastLoggedX else 0} " +
+                "overlayY=${if (::overlayCanvasView.isInitialized) overlayCanvasView.lastLoggedY else 0}"
+        )
     }
 
     /** Dipanggil di thread capture untuk setiap frame. */
@@ -681,34 +706,97 @@ class PredictorService : Service() {
             style = Paint.Style.FILL
         }
 
+        private val mockLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.YELLOW
+            textSize = 30f
+            typeface = android.graphics.Typeface.create(
+                android.graphics.Typeface.DEFAULT,
+                android.graphics.Typeface.BOLD
+            )
+            setShadowLayer(4f, 1f, 1f, Color.BLACK)
+        }
+
+        var lastLoggedX: Int = Int.MIN_VALUE
+            private set
+        var lastLoggedY: Int = Int.MIN_VALUE
+            private set
+        private var lastLoggedWidth: Int = -1
+        private var lastLoggedHeight: Int = -1
+
         init {
             setWillNotDraw(false)
         }
 
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            logOverlayCoordinates()
+        }
+
+        override fun onLayout(
+            changed: Boolean,
+            left: Int,
+            top: Int,
+            right: Int,
+            bottom: Int
+        ) {
+            super.onLayout(changed, left, top, right, bottom)
+            logOverlayCoordinates()
+        }
+
+        private fun logOverlayCoordinates() {
+            if (!Config.LOG_COORDINATES || !isAttachedToWindow) return
+
+            getLocationOnScreen(locOnScreen)
+            val currentX = locOnScreen[0]
+            val currentY = locOnScreen[1]
+            val currentW = width
+            val currentH = height
+
+            if (currentX == lastLoggedX &&
+                currentY == lastLoggedY &&
+                currentW == lastLoggedWidth &&
+                currentH == lastLoggedHeight
+            ) {
+                return
+            }
+
+            lastLoggedX = currentX
+            lastLoggedY = currentY
+            lastLoggedWidth = currentW
+            lastLoggedHeight = currentH
+
+            Log.d(
+                COORD_LOG_TAG,
+                "OVERLAY viewW=$currentW viewH=$currentH locX=$currentX locY=$currentY"
+            )
+            Log.d(
+                COORD_LOG_TAG,
+                "MAPPING displayW=$realW displayH=$realH captureW=$capW captureH=$capH " +
+                    "overlayW=$currentW overlayH=$currentH overlayX=$currentX overlayY=$currentY"
+            )
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            // Sembunyikan overlay dari menu: tidak menggambar apa pun (deteksi tetap berjalan)
             if (OverlaySettings.overlayHidden) return
-            val theme = themeManager.currentTheme
 
-            // Batas meja: dari hasil deteksi kain (koordinat relatif frame -> layar -> view).
-            // Hanya dipakai jika orientasi deteksi sama dengan orientasi layar saat ini.
+            val mockMode = Config.USE_MOCK_DATA
+
+            // MOCK memakai seluruh geometri simulasi. LIVE hanya memakai hasil deteksi.
             val region = tableRegion
             val rw = realW
             val rh = realH
-            val detected = region != null && rw > 0 && rh > 0 &&
+            val detectedTable = !mockMode &&
+                region != null &&
+                rw > 0 &&
+                rh > 0 &&
                 region.isLandscape == (rw >= rh)
 
-            val tableBounds = if (detected && region != null) {
-                getLocationOnScreen(locOnScreen)
-                ShotGeometry.TableBounds(
-                    left = region.left * rw - locOnScreen[0],
-                    top = region.top * rh - locOnScreen[1],
-                    right = region.right * rw - locOnScreen[0],
-                    bottom = region.bottom * rh - locOnScreen[1]
-                )
-            } else {
-                // Cadangan (mock) sampai meja terdeteksi; kotak tepi tidak digambar
+            if (!mockMode && !detectedTable) {
+                return
+            }
+
+            val tableBounds = if (mockMode) {
                 val marginX = width * 0.12f
                 val marginY = height * 0.16f
                 ShotGeometry.TableBounds(
@@ -717,9 +805,18 @@ class PredictorService : Service() {
                     right = width - marginX,
                     bottom = height - marginY
                 )
+            } else {
+                getLocationOnScreen(locOnScreen)
+                val liveRegion = region ?: return
+                ShotGeometry.TableBounds(
+                    left = liveRegion.left * rw - locOnScreen[0],
+                    top = liveRegion.top * rh - locOnScreen[1],
+                    right = liveRegion.right * rw - locOnScreen[0],
+                    bottom = liveRegion.bottom * rh - locOnScreen[1]
+                )
             }
-            val ballRadius = (tableBounds.height * 0.032f).coerceAtLeast(14f)
 
+            val ballRadius = (tableBounds.height * 0.032f).coerceAtLeast(14f)
             val midX = (tableBounds.left + tableBounds.right) * 0.5f
             val pockets = listOf(
                 ShotGeometry.Vec2(tableBounds.left, tableBounds.top),
@@ -730,116 +827,115 @@ class PredictorService : Service() {
                 ShotGeometry.Vec2(tableBounds.right, tableBounds.bottom)
             )
 
-            if (detected) {
-                // Gambar sedikit DI LUAR kain (di bantalan/rel) supaya garis overlay
-                // tidak tertangkap sebagai bagian kain pada deteksi berikutnya.
-                tableBorderPaint.color = theme.accent
-                val pad = tableBorderPaint.strokeWidth
-                canvas.drawRect(
-                    tableBounds.left - pad,
-                    tableBounds.top - pad,
-                    tableBounds.right + pad,
-                    tableBounds.bottom + pad,
-                    tableBorderPaint
-                )
-                // Penanda enam pocket (empat sudut + tengah sisi panjang)
-                pockets.forEach { pocket ->
-                    canvas.drawCircle(pocket.x, pocket.y, 12f, pocketMarkerPaint)
-                }
-            }
-
-            // Bola putih: posisi asli dari deteksi jika meja & bola putih terdeteksi,
-            // selain itu posisi mock lama (hanya saat meja belum terdeteksi).
-            val cueState = detectedCue
-            val useRealCue = detected && cueState != null
-            val cueBall = if (cueState != null && useRealCue) {
-                getLocationOnScreen(locOnScreen)
-                ShotGeometry.BallState(
-                    number = 0,
-                    position = ShotGeometry.Vec2(
-                        cueState.x * rw - locOnScreen[0],
-                        cueState.y * rh - locOnScreen[1]
-                    )
-                )
-            } else {
-                ShotGeometry.BallState(
+            if (mockMode) {
+                // Semua data simulasi dibuat dan digunakan hanya dalam cabang MOCK.
+                val mockCueBall = ShotGeometry.BallState(
                     number = 0,
                     position = ShotGeometry.Vec2(
                         tableBounds.left + tableBounds.width * 0.28f,
                         tableBounds.top + tableBounds.height * 0.58f
                     )
                 )
-            }
-
-            val mockObjectBalls = listOf(
-                ShotGeometry.BallState(
-                    number = 1,
-                    position = ShotGeometry.Vec2(
-                        tableBounds.left + tableBounds.width * 0.62f,
-                        tableBounds.top + tableBounds.height * 0.36f
-                    )
-                ),
-                ShotGeometry.BallState(
-                    number = 11,
-                    position = ShotGeometry.Vec2(
-                        tableBounds.left + tableBounds.width * 0.72f,
-                        tableBounds.top + tableBounds.height * 0.64f
-                    )
-                ),
-                ShotGeometry.BallState(
-                    number = 8,
-                    position = ShotGeometry.Vec2(
-                        tableBounds.left + tableBounds.width * 0.52f,
-                        tableBounds.top + tableBounds.height * 0.74f
+                val mockObjectBalls = listOf(
+                    ShotGeometry.BallState(
+                        number = 1,
+                        position = ShotGeometry.Vec2(
+                            tableBounds.left + tableBounds.width * 0.62f,
+                            tableBounds.top + tableBounds.height * 0.36f
+                        )
+                    ),
+                    ShotGeometry.BallState(
+                        number = 11,
+                        position = ShotGeometry.Vec2(
+                            tableBounds.left + tableBounds.width * 0.72f,
+                            tableBounds.top + tableBounds.height * 0.64f
+                        )
+                    ),
+                    ShotGeometry.BallState(
+                        number = 8,
+                        position = ShotGeometry.Vec2(
+                            tableBounds.left + tableBounds.width * 0.52f,
+                            tableBounds.top + tableBounds.height * 0.74f
+                        )
                     )
                 )
-            )
 
-            if (Config.USE_MOCK_DATA) {
-                // Bola putih mock hanya di mode cadangan; bola putih palsu akan
-                // tertangkap capture dan mengganggu deteksi bola putih asli.
-                if (!detected) drawMockBall(canvas, cueBall, ballRadius)
+                drawMockBall(canvas, mockCueBall, ballRadius)
                 mockObjectBalls.forEach { drawMockBall(canvas, it, ballRadius) }
-            }
+                canvas.drawText("MOCK", 24f, 42f, mockLabelPaint)
 
-            if (useRealCue) {
-                // Cincin hijau di luar bola putih asli (bukan warna putih, tidak ikut terdeteksi)
-                canvas.drawCircle(
-                    cueBall.position.x,
-                    cueBall.position.y,
-                    ballRadius + 4f,
-                    cueMarkerPaint
+                val angleRad = (mockAimAngleDeg * PI / 180.0).toFloat()
+                val prediction = ShotGeometry.calculateShot(
+                    cueBall = mockCueBall,
+                    objectBalls = mockObjectBalls,
+                    pockets = pockets,
+                    tableBounds = tableBounds,
+                    ballRadius = ballRadius,
+                    aimAngleRad = angleRad,
+                    cuePower = mockCuePower
                 )
+
+                drawPrediction(canvas, tableBounds, prediction)
+                return
             }
 
-            // Meja sudah terdeteksi tetapi bola putih belum: jangan gambar garis dari posisi palsu
-            if (detected && cueState == null) return
-
-            // Sudut dari stik asli jika terdeteksi; selain itu dari slider manual
-            val effectiveAngleDeg = detectedAim?.aimAngleDeg ?: mockAimAngleDeg
-            val angleRad = (effectiveAngleDeg * PI / 180.0).toFloat()
-            val prediction = ShotGeometry.calculateShot(
-                cueBall = cueBall,
-                objectBalls = mockObjectBalls,
-                pockets = pockets,
-                tableBounds = tableBounds,
-                ballRadius = ballRadius,
-                aimAngleRad = angleRad,
-                cuePower = mockCuePower
+            // LIVE: cue marker hanya boleh muncul jika meja dan cue benar-benar terdeteksi.
+            val cueState = detectedCue ?: return
+            getLocationOnScreen(locOnScreen)
+            val liveCueBall = ShotGeometry.BallState(
+                number = 0,
+                position = ShotGeometry.Vec2(
+                    cueState.x * rw - locOnScreen[0],
+                    cueState.y * rh - locOnScreen[1]
+                )
+            )
+            canvas.drawCircle(
+                liveCueBall.position.x,
+                liveCueBall.position.y,
+                ballRadius + 4f,
+                cueMarkerPaint
             )
 
+            // LIVE tidak memiliki target-ball detector. Jangan panggil ShotGeometry,
+            // jangan masukkan mockObjectBalls, dan jangan gambar ghost/cue/target line.
+            // Sudut LIVE juga tidak boleh fallback ke mockAimAngleDeg.
+            val effectiveAngleDeg = detectedAim?.aimAngleDeg ?: return
+            if (!effectiveAngleDeg.isFinite()) return
+        }
+
+        private fun drawPrediction(
+            canvas: Canvas,
+            tableBounds: ShotGeometry.TableBounds,
+            prediction: ShotGeometry.Prediction
+        ) {
             canvas.save()
-            canvas.clipRect(tableBounds.left, tableBounds.top, tableBounds.right, tableBounds.bottom)
+            canvas.clipRect(
+                tableBounds.left,
+                tableBounds.top,
+                tableBounds.right,
+                tableBounds.bottom
+            )
 
             if (OverlaySettings.longGuideline) {
                 prediction.cueLine?.let { line ->
-                    canvas.drawLine(line.start.x, line.start.y, line.end.x, line.end.y, cueLinePaint)
+                    canvas.drawLine(
+                        line.start.x,
+                        line.start.y,
+                        line.end.x,
+                        line.end.y,
+                        cueLinePaint
+                    )
                 }
             }
 
             if (OverlaySettings.ghostBall) {
                 prediction.ghostBallCenter?.let { ghost ->
-                    canvas.drawCircle(ghost.x, ghost.y, ballRadius, ghostBallPaint)
+                    canvas.drawCircle(
+                        ghost.x,
+                        ghost.y,
+                        (tableBounds.height * 0.032f).coerceAtLeast(14f),
+                        ghostBallPaint
+                    )
                 }
             }
 
@@ -884,6 +980,8 @@ class PredictorService : Service() {
     }
 
     companion object {
+        private const val COORD_LOG_TAG = "PP2_COORD"
+
         const val EXTRA_RESULT_CODE = "capture_result_code"
         const val EXTRA_RESULT_DATA = "capture_result_data"
     }
