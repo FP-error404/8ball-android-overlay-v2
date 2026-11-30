@@ -123,7 +123,8 @@ object TargetBallDetector {
 
     // ---- Verifikasi bentuk ----
     private const val INNER_BOX_HALF = 0.64f             // setengah sisi kotak dalam (kali radius)
-    private const val MIN_INNER_FILL = 0.90f
+    private const val MIN_INNER_FILL = 0.85f            // sebelumnya 0.90 (bola ujung rack lolos di 0.89)
+    private const val FILL_CONF_BASE = 0.90f             // dasar normalisasi confidence, sengaja tetap 0.90
     private const val NRAYS = 16
     private const val RAY_MAX_FACTOR = 1.5f
     private const val MIN_FREE_RAYS = 8
@@ -669,7 +670,7 @@ object TargetBallDetector {
         val look = analyzeLook(sc, cxp, cyp, dl) ?: return null
 
         val voteFrac = min(1f, voteCount / fullVotes)
-        val fillN = ((fill - MIN_INNER_FILL) / (1f - MIN_INNER_FILL)).coerceIn(0f, 1f)
+        val fillN = ((fill - FILL_CONF_BASE) / (1f - FILL_CONF_BASE)).coerceIn(0f, 1f)
         val conf = (0.5f * voteFrac + 0.3f * circularity + 0.2f * fillN).coerceIn(0f, 1f)
         return Accepted(cxp, cyp, conf, look)
     }
