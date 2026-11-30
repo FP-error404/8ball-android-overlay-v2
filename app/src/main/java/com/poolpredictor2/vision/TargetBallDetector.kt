@@ -149,16 +149,41 @@ object TargetBallDetector {
     private const val LOG_MIN_GAP_MS = 1000L        // satu dump per detik
     @Volatile private var lastDiagMs = 0L
 
-    /** Penampung log satu panggilan detect(). Null jika dump belum waktunya. */
-    private class DiagLog(val step: Int) {
+    /** Satu kandidat yang ditolak (atau dilewati), untuk digambar di frame debug. Koordinat = piksel frame. */
+    class DebugReject(val x: Float, val y: Float, val reason: String, val label: String)
+
+    /** Hasil pemindaian diagnostik satu frame (hanya untuk gambar debug, tidak dipakai deteksi). */
+    class DebugScan(
+        val rejects: List<DebugReject>,
+        val accepted: List<Pair<Float, Float>>,
+        val summaryLines: List<String>,
+        val ballRadiusPx: Float
+    )
+
+    /** Penampung log/diagnostik satu panggilan run(). */
+    private class DiagLog(val step: Int, val toLogcat: Boolean) {
         val lines = ArrayList<String>()
         val counts = LinkedHashMap<String, Int>()
+        val rejects = ArrayList<DebugReject>()
+        val acceptedPts = ArrayList<Pair<Float, Float>>()
+        val summary = ArrayList<String>()
         var skipAcc = 0
+        var ballRpx = 0f
         private val cap = 70
+        private val rejectCap = 250
 
-        fun add(reason: String, line: String) {
+        fun add(
+            reason: String,
+            line: String,
+            x: Float = Float.NaN,
+            y: Float = Float.NaN,
+            label: String = ""
+        ) {
             counts[reason] = (counts[reason] ?: 0) + 1
             if (lines.size < cap) lines.add(line)
+            if (!x.isNaN() && !y.isNaN() && rejects.size < rejectCap) {
+                rejects.add(DebugReject(x, y, reason, label))
+            }
         }
     }
 
@@ -212,6 +237,42 @@ object TargetBallDetector {
         table: TableRegion,
         cue: CueBallState
     ): TargetBallResult {
+        val nowMs = System.nanoTime() / 1_000_000L
+        val diag: DiagLog? =
+            if (LOG_REJECTS && nowMs - lastDiagMs >= LOG_MIN_GAP_MS) DiagLog(STEP, true) else null
+        return runDetect(buf, width, height, rowStride, pixelStride, table, cue, diag)
+    }
+
+    /**
+     * Pemindaian diagnostik untuk frame debug (tombol Simpan Frame). Menjalankan deteksi yang sama
+     * pada buffer yang diberikan lalu mengembalikan kandidat yang ditolak beserta alasannya.
+     * Tidak mengubah state detektor dan hasilnya tidak dipakai oleh pipeline deteksi.
+     */
+    fun debugScan(
+        buf: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        table: TableRegion,
+        cue: CueBallState
+    ): DebugScan {
+        val diag = DiagLog(STEP, false)
+        runDetect(buf, width, height, rowStride, pixelStride, table, cue, diag)
+        return DebugScan(diag.rejects, diag.acceptedPts, diag.summary, diag.ballRpx)
+    }
+
+    /** Logika deteksi asli (tidak diubah). [diag] hanya mengamati. */
+    private fun runDetect(
+        buf: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        table: TableRegion,
+        cue: CueBallState,
+        diag: DiagLog?
+    ): TargetBallResult {
         val roiL = max(0, (table.left * width).toInt())
         val roiT = max(0, (table.top * height).toInt())
         val roiR = min(width, (table.right * width).toInt())
@@ -226,10 +287,7 @@ object TargetBallDetector {
         val gw = (roiR - roiL) / STEP
         val gh = (roiB - roiT) / STEP
         val radiusRel = ballR / width
-
-        val nowMs = System.nanoTime() / 1_000_000L
-        val diag: DiagLog? =
-            if (LOG_REJECTS && nowMs - lastDiagMs >= LOG_MIN_GAP_MS) DiagLog(STEP) else null
+        if (diag != null) diag.ballRpx = ballR
 
         if (rc < 2.5f || gw < 16 || gh < 16) {
             diagExit(diag, "grid terlalu kecil rc=${f2(rc)} gw=$gw gh=$gh")
@@ -387,7 +445,10 @@ object TargetBallDetector {
                     diag.add(
                         "lewat-dekat-ditolak",
                         "LEWAT dekat kandidat ditolak cand=(${roiL + gx * STEP},${roiT + gy * STEP}) " +
-                            "suara=${(100f * votes[idx] / fullVotes).toInt()}%"
+                            "suara=${(100f * votes[idx] / fullVotes).toInt()}%",
+                        (roiL + gx * STEP).toFloat(),
+                        (roiT + gy * STEP).toFloat(),
+                        "skip"
                     )
                 }
                 continue
@@ -402,6 +463,14 @@ object TargetBallDetector {
             }
         }
         if (diag != null) {
+            diag.summary.add("kandidat=${candidates.size} dicek=$checks voteMin=$voteMin berhenti=$stopReason diterima=${accepted.size}")
+            diag.summary.add(
+                "ditolak: " + (
+                    if (diag.counts.isEmpty()) "-"
+                    else diag.counts.entries.joinToString(" ") { "${it.key}=${it.value}" }
+                    )
+            )
+            for (a in accepted) diag.acceptedPts.add(Pair(a.x, a.y))
             flushDiag(
                 diag,
                 "roi=($roiL,$roiT)-($roiR,$roiB) ballR=${f2(ballR)}px clothHue=$clothHue " +
@@ -477,7 +546,7 @@ object TargetBallDetector {
         val fill = fgN.toFloat() / tot
         if (fill < MIN_INNER_FILL) {
             if (dl != null) {
-                dl.add("fill", "TOLAK fill ${candTxt(sc, gx, gy, voteCount, fullVotes)} fill=${f2(fill)} min=${f2(MIN_INNER_FILL)}")
+                dl.add("fill", "TOLAK fill ${candTxt(sc, gx, gy, voteCount, fullVotes)} fill=${f2(fill)} min=${f2(MIN_INNER_FILL)}", (sc.roiL + gx * STEP).toFloat(), (sc.roiT + gy * STEP).toFloat(), "fill ${f2(fill)}")
             }
             return null
         }
@@ -509,7 +578,7 @@ object TargetBallDetector {
                 // Sinar k=0 ke kanan, naik searah jarum jam (k=4 bawah, 8 kiri, 12 atas). X = terhalang foreground.
                 val mask = StringBuilder()
                 for (k in 0 until NRAYS) mask.append(if (hits[k] < 0f) 'X' else '.')
-                dl.add("rays", "TOLAK free-rays ${candTxt(sc, gx, gy, voteCount, fullVotes)} bebas=$free/$NRAYS min=$MIN_FREE_RAYS sinar=$mask")
+                dl.add("rays", "TOLAK free-rays ${candTxt(sc, gx, gy, voteCount, fullVotes)} bebas=$free/$NRAYS min=$MIN_FREE_RAYS sinar=$mask", (sc.roiL + gx * STEP).toFloat(), (sc.roiT + gy * STEP).toFloat(), "rays $free/$NRAYS")
             }
             return null
         }
@@ -530,14 +599,14 @@ object TargetBallDetector {
         val radiusPx = tmp[free / 2] * STEP
         if (radiusPx < minEdge || radiusPx > maxEdge) {
             if (dl != null) {
-                dl.add("radius", "TOLAK radius ${candTxt(sc, gx, gy, voteCount, fullVotes)} rMedian=${f2(radiusPx)}px rentang=${f2(minEdge)}..${f2(maxEdge)} bebas=$free/$NRAYS")
+                dl.add("radius", "TOLAK radius ${candTxt(sc, gx, gy, voteCount, fullVotes)} rMedian=${f2(radiusPx)}px rentang=${f2(minEdge)}..${f2(maxEdge)} bebas=$free/$NRAYS", (sc.roiL + gx * STEP).toFloat(), (sc.roiT + gy * STEP).toFloat(), "radius ${f1(radiusPx)} (${f1(minEdge)}-${f1(maxEdge)})")
             }
             return null
         }
         val circularity = inRange.toFloat() / free
         if (circularity < MIN_CIRCULARITY) {
             if (dl != null) {
-                dl.add("circ", "TOLAK circularity ${candTxt(sc, gx, gy, voteCount, fullVotes)} circ=${f2(circularity)} min=${f2(MIN_CIRCULARITY)} bebas=$free/$NRAYS")
+                dl.add("circ", "TOLAK circularity ${candTxt(sc, gx, gy, voteCount, fullVotes)} circ=${f2(circularity)} min=${f2(MIN_CIRCULARITY)} bebas=$free/$NRAYS", (sc.roiL + gx * STEP).toFloat(), (sc.roiT + gy * STEP).toFloat(), "circ ${f2(circularity)}")
             }
             return null
         }
@@ -580,7 +649,7 @@ object TargetBallDetector {
             val dPocket = hypot(cxp - sc.pockets[i], cyp - sc.pockets[i + 1])
             if (dPocket < pocketR) {
                 if (dl != null) {
-                    dl.add("pocket", "TOLAK pocket ctr=(${f1(cxp)},${f1(cyp)}) jarak=${f1(dPocket)}px batas=${f1(pocketR)}px")
+                    dl.add("pocket", "TOLAK pocket ctr=(${f1(cxp)},${f1(cyp)}) jarak=${f1(dPocket)}px batas=${f1(pocketR)}px", cxp, cyp, "pocket")
                 }
                 return null
             }
@@ -591,7 +660,7 @@ object TargetBallDetector {
         val dCue = hypot(cxp - sc.cueX, cyp - sc.cueY)
         if (dCue < CUE_EXCLUSION_DIAMETERS * 2f * ballR) {
             if (dl != null) {
-                dl.add("cue", "TOLAK cue ctr=(${f1(cxp)},${f1(cyp)}) jarak=${f1(dCue)}px batas=${f1(CUE_EXCLUSION_DIAMETERS * 2f * ballR)}px")
+                dl.add("cue", "TOLAK cue ctr=(${f1(cxp)},${f1(cyp)}) jarak=${f1(dCue)}px batas=${f1(CUE_EXCLUSION_DIAMETERS * 2f * ballR)}px", cxp, cyp, "cue")
             }
             return null
         }
@@ -616,7 +685,7 @@ object TargetBallDetector {
         val ringOuter = 1.35f * ballR
         val ri = Math.ceil(ringOuter.toDouble()).toInt()
         if (ix - ri < 0 || iy - ri < 0 || ix + ri >= sc.width || iy + ri >= sc.height) {
-            if (dl != null) dl.add("look-tepi-frame", "TOLAK look-tepi-frame ctr=($ix,$iy)")
+            if (dl != null) dl.add("look-tepi-frame", "TOLAK look-tepi-frame ctr=($ix,$iy)", ix.toFloat(), iy.toFloat(), "look-tepi")
             return null
         }
 
@@ -675,7 +744,7 @@ object TargetBallDetector {
             }
         }
         if (bodyTotal < 20) {
-            if (dl != null) dl.add("look-body-kecil", "TOLAK look-body-kecil ctr=($ix,$iy) body=$bodyTotal min=20")
+            if (dl != null) dl.add("look-body-kecil", "TOLAK look-body-kecil ctr=($ix,$iy) body=$bodyTotal min=20", ix.toFloat(), iy.toFloat(), "look-body $bodyTotal")
             return null
         }
         val bodyF = bodyTotal.toFloat()
@@ -701,7 +770,10 @@ object TargetBallDetector {
                             "${pct(bestCount / bodyF)}% min=${pct(COLOR_MIN_FRACTION)}% | " +
                             "merah=${pct(counts[C_RED] / bodyF)}% maroon=${pct(counts[C_MAROON] / bodyF)}% " +
                             "putih=${pct(counts[C_WHITE] / bodyF)}% hitam=${pct(counts[C_BLACK] / bodyF)}% " +
-                            "kain=${pct(counts[C_CLOTH] / bodyF)}% lain=${pct(counts[C_OTHER] / bodyF)}%"
+                            "kain=${pct(counts[C_CLOTH] / bodyF)}% lain=${pct(counts[C_OTHER] / bodyF)}%",
+                        ix.toFloat(),
+                        iy.toFloat(),
+                        "look-warna ${pct(bestCount / bodyF)}%"
                     )
                 }
                 return null
@@ -711,14 +783,14 @@ object TargetBallDetector {
         // Bayangan / area gelap: bola hitam harus punya tepi yang jelas terhadap kain di sekitarnya.
         if (colorCls == C_BLACK) {
             if (ringTotal < 10) {
-                if (dl != null) dl.add("look-hitam-ring", "TOLAK look-hitam-ring ctr=($ix,$iy) ring=$ringTotal min=10")
+                if (dl != null) dl.add("look-hitam-ring", "TOLAK look-hitam-ring ctr=($ix,$iy) ring=$ringTotal min=10", ix.toFloat(), iy.toFloat(), "hitam-ring $ringTotal")
                 return null
             }
             val bodyMeanV = bodyVSum.toFloat() / bodyTotal
             val ringMeanV = ringVSum.toFloat() / ringTotal
             if (ringMeanV - bodyMeanV < SHADOW_STEP_MIN) {
                 if (dl != null) {
-                    dl.add("look-hitam-bayangan", "TOLAK look-hitam-bayangan ctr=($ix,$iy) selisihV=${f1(ringMeanV - bodyMeanV)} min=$SHADOW_STEP_MIN")
+                    dl.add("look-hitam-bayangan", "TOLAK look-hitam-bayangan ctr=($ix,$iy) selisihV=${f1(ringMeanV - bodyMeanV)} min=$SHADOW_STEP_MIN", ix.toFloat(), iy.toFloat(), "hitam-bayangan ${f1(ringMeanV - bodyMeanV)}")
                 }
                 return null
             }
@@ -840,10 +912,12 @@ object TargetBallDetector {
 
     private fun diagExit(dl: DiagLog?, reason: String) {
         if (dl == null) return
+        dl.summary.add("EXIT $reason")
         flushDiag(dl, "EXIT $reason", null)
     }
 
     private fun flushDiag(dl: DiagLog, head: String, accepted: List<Accepted>?) {
+        if (!dl.toLogcat) return
         lastDiagMs = System.nanoTime() / 1_000_000L
         diagLine("==== target-detect $head")
         if (accepted != null) {
