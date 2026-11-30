@@ -72,7 +72,7 @@ object TargetBallDetector {
     const val ID_BASE = 100
 
     // ---- Ukuran ----
-    private const val BALL_TABLE_FRACTION = 0.0145f     // sama dengan CueBallDetector
+    const val BALL_TABLE_FRACTION = 0.0145f            // sumber radius bersama: 1,45% lebar area meja
     private const val MIN_RADIUS_FACTOR = 0.75f
     private const val MAX_RADIUS_FACTOR = 1.30f
     private const val MIN_CIRCULARITY = 0.65f
