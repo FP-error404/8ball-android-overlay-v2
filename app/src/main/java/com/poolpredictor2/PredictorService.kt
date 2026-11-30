@@ -595,7 +595,7 @@ class PredictorService : Service() {
                                     right = table.right * rw,
                                     bottom = table.bottom * rh
                                 )
-                                val ballRadius = (bounds.height * 0.032f).coerceAtLeast(14f)
+                                val ballRadius = TargetBallDetector.BALL_TABLE_FRACTION * bounds.width
                                 val midX = (bounds.left + bounds.right) * 0.5f
                                 val pockets = listOf(
                                     ShotGeometry.Vec2(bounds.left, bounds.top),
@@ -1272,7 +1272,7 @@ class PredictorService : Service() {
                 )
             }
 
-            val ballRadius = (tableBounds.height * 0.032f).coerceAtLeast(14f)
+            val ballRadius = TargetBallDetector.BALL_TABLE_FRACTION * tableBounds.width
             val midX = (tableBounds.left + tableBounds.right) * 0.5f
             val pockets = listOf(
                 ShotGeometry.Vec2(tableBounds.left, tableBounds.top),
@@ -1456,7 +1456,7 @@ class PredictorService : Service() {
                     canvas.drawCircle(
                         ghost.x,
                         ghost.y,
-                        (tableBounds.height * 0.032f).coerceAtLeast(14f),
+                        TargetBallDetector.BALL_TABLE_FRACTION * tableBounds.width,
                         ghostBallPaint
                     )
                 }
