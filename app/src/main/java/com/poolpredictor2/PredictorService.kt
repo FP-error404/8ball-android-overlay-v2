@@ -766,7 +766,27 @@ class PredictorService : Service() {
             }
             val raw = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
             val dbg = raw.copy(Bitmap.Config.ARGB_8888, true)
-            drawDebugAnnotations(Canvas(dbg), width, height)
+
+            // Pemindaian diagnostik: jalankan deteksi bola yang sama pada frame ini hanya untuk
+            // digambar (kandidat ditolak + alasannya). Hasilnya tidak masuk ke pipeline deteksi.
+            val scanTable = tableRegion
+            val scanCue = detectedCue
+            var debugScan: TargetBallDetector.DebugScan? = null
+            var scanNote: String? = null
+            if (scanTable == null) {
+                scanNote = "scan bola: meja belum terkunci"
+            } else if (scanCue == null) {
+                scanNote = "scan bola: bola putih tak terbaca, deteksi bola tidak jalan"
+            } else {
+                try {
+                    debugScan = TargetBallDetector.debugScan(
+                        buf, width, height, rowStride, pixelStride, scanTable, scanCue
+                    )
+                } catch (e: Exception) {
+                    scanNote = "scan bola gagal: ${e.javaClass.simpleName}"
+                }
+            }
+            drawDebugAnnotations(Canvas(dbg), width, height, debugScan, scanNote)
 
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val okRaw = saveBitmapToGallery(raw, "pp2_${stamp}_raw.png")
@@ -785,7 +805,13 @@ class PredictorService : Service() {
         }
     }
 
-    private fun drawDebugAnnotations(canvas: Canvas, width: Int, height: Int) {
+    private fun drawDebugAnnotations(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        scan: TargetBallDetector.DebugScan? = null,
+        scanNote: String? = null
+    ) {
         val tablePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 2f
@@ -844,6 +870,53 @@ class PredictorService : Service() {
             "bola=$count | $aimText | garis: $lastGeomNote | deteksi bola ${ms}ms | ${"%.0f".format(lastFps)} fps | ${width}x${height}",
             8f, textPaint.textSize + 4f, textPaint
         )
+
+        // ---- Diagnostik deteksi bola (hanya gambar, tidak mengubah hasil deteksi) ----
+        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = (height * 0.03f).coerceAtLeast(12f)
+            color = Color.WHITE
+            setShadowLayer(3f, 1f, 1f, Color.BLACK)
+        }
+        val bottomLines = ArrayList<String>()
+        bottomLines.add("merah=ditolak (alasan di label) abu=dilewati hijau=diterima scan kuning=tracker")
+        if (scanNote != null) bottomLines.add(scanNote)
+        if (scan != null) {
+            val rejPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2f
+                color = Color.rgb(255, 82, 82)
+            }
+            val skipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.5f
+                color = Color.rgb(158, 158, 158)
+            }
+            val okPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.rgb(105, 240, 174)
+            }
+            val r = scan.ballRadiusPx
+            for (pt in scan.accepted) {
+                canvas.drawCircle(pt.first, pt.second, 3.5f, okPaint)
+            }
+            var n = 0
+            for (rj in scan.rejects) {
+                val skipped = rj.reason == "lewat-dekat-ditolak"
+                canvas.drawCircle(rj.x, rj.y, r, if (skipped) skipPaint else rejPaint)
+                labelPaint.color = if (skipped) Color.LTGRAY else Color.rgb(255, 138, 128)
+                val dy = if (n % 2 == 0) -r - 3f else r + labelPaint.textSize
+                canvas.drawText(rj.label, rj.x + r * 0.6f, rj.y + dy, labelPaint)
+                n++
+            }
+            labelPaint.color = Color.WHITE
+            bottomLines.addAll(scan.summaryLines)
+        }
+        val lineH = labelPaint.textSize + 3f
+        var ty = height - 8f - lineH * (bottomLines.size - 1)
+        for (line in bottomLines) {
+            canvas.drawText(line, 8f, ty, labelPaint)
+            ty += lineH
+        }
     }
 
     private fun saveBitmapToGallery(bmp: Bitmap, displayName: String): Boolean {
