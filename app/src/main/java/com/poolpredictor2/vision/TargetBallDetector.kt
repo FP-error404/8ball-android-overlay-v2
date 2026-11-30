@@ -85,6 +85,12 @@ object TargetBallDetector {
     /** false = relaksasi dekat-sinar dimatikan (perilaku filter sama persis dengan versi lama). */
     @Volatile var aimRelaxEnabled = true
 
+    /**
+     * Batas suara KHUSUS sel dekat sinar bidik (pecahan suara lingkaran penuh). Sel yang jauh dari sinar
+     * tetap memakai voteMinFraction. Dipaksa 0,10..voteMinFraction. Hanya aktif kalau aimRelaxEnabled.
+     */
+    @Volatile var aimVoteMinFraction = 0.20f
+
     /** voteMin (jumlah suara) dan pecahannya yang dipakai pada pemindaian terakhir, untuk log. */
     @Volatile var lastVoteMin = 0
     @Volatile var lastVoteMinFraction = 0f
@@ -133,6 +139,7 @@ object TargetBallDetector {
     // ---- Voting kontur ----
     private const val VOTE_MIN_FRACTION = 0.40f          // nilai asli (baseline) = batas atas voteMinFraction
     private const val VOTE_MIN_FRACTION_LOW = 0.30f      // batas bawah voteMinFraction (debug)
+    private const val AIM_VOTE_MIN_FRACTION_LOW = 0.10f  // batas bawah aimVoteMinFraction (debug)
     private const val MAX_CONTOUR_CELLS = 30000
     private const val MAX_FG_FRACTION = 0.45f
     private const val MAX_CHECKS = 150
@@ -229,7 +236,16 @@ object TargetBallDetector {
                     tag = " [DEKAT-SINAR perp=" + String.format(java.util.Locale.US, "%.1f", perp) + "px]"
                     star = "*"
                     aimNearCount++
-                    if (aimNear.size < 6) aimNear.add("(" + x.toInt() + "," + y.toInt() + ") " + reason)
+                    // Daftar alasan di frame debug: lewati duplikat "lewat-dekat", tampilkan % suara kandidat.
+                    if (reason != "lewat-dekat-ditolak" && aimNear.size < 4) {
+                        var sv = ""
+                        val i0 = line.indexOf("suara=")
+                        if (i0 >= 0) {
+                            val i1 = line.indexOf('%', i0)
+                            if (i1 > i0) sv = " s=" + line.substring(i0 + 6, i1) + "%"
+                        }
+                        aimNear.add("(" + x.toInt() + "," + y.toInt() + ") " + reason + sv)
+                    }
                 }
             }
             if (lines.size < cap) lines.add(line + tag)
@@ -258,7 +274,8 @@ object TargetBallDetector {
         val pockets: FloatArray,
         val aimActive: Boolean,
         val aimDx: Float,
-        val aimDy: Float
+        val aimDy: Float,
+        val voteMin: Int
     )
 
     private class Look(
@@ -274,7 +291,9 @@ object TargetBallDetector {
         val y: Float,
         val confidence: Float,
         val look: Look,
-        val relaxed: Boolean = false   // lolos hanya karena relaksasi dekat-sinar
+        val relaxed: Boolean = false,  // lolos hanya karena relaksasi circ/radius/warna dekat-sinar
+        val lowVote: Boolean = false,  // lolos hanya karena batas suara dekat-sinar (suara < voteMin global)
+        val votePct: Int = 0           // suara kandidat (% dari lingkaran penuh)
     )
 
     private class Pt(val x: Float, val y: Float)
@@ -472,9 +491,30 @@ object TargetBallDetector {
         val voteMin = (vFrac * fullVotes).toInt()
         lastVoteMin = voteMin
         lastVoteMinFraction = vFrac
+        // Batas suara lebih rendah KHUSUS sel dekat sinar bidik (bola yang dibidik tertutup cincin ghost +
+        // garis game, jadi busur konturnya sedikit). Sel yang jauh dari sinar tetap memakai voteMin.
+        val aimVoteOn = aimOn && aimRelaxEnabled
+        val aimVoteMin = min(
+            voteMin,
+            (aimVoteMinFraction.coerceIn(AIM_VOTE_MIN_FRACTION_LOW, vFrac) * fullVotes).toInt()
+        )
+        val aimCueXpx = cue.x * width
+        val aimCueYpx = cue.y * height
+        var aimVoteExtra = 0
         val candidates = ArrayList<Int>()
         for (i in 0 until cells) {
-            if (votes[i] >= voteMin) candidates.add(i)
+            val v = votes[i]
+            if (v >= voteMin) {
+                candidates.add(i)
+            } else if (aimVoteOn && v >= aimVoteMin &&
+                isNearAimPx(
+                    aimCueXpx, aimCueYpx, aimDx, aimDy, ballR,
+                    (roiL + (i % gw) * STEP).toFloat(), (roiT + (i / gw) * STEP).toFloat()
+                )
+            ) {
+                candidates.add(i)
+                aimVoteExtra++
+            }
         }
         if (candidates.isEmpty()) {
             if (diag != null) {
@@ -499,7 +539,7 @@ object TargetBallDetector {
                 (roiL + roiR) / 2f, roiT.toFloat(),
                 (roiL + roiR) / 2f, roiB.toFloat()
             ),
-            aimOn, aimDx, aimDy
+            aimOn, aimDx, aimDy, voteMin
         )
 
         val sepCells = MIN_SEPARATION_DIAMETERS * 2f * rc
@@ -554,14 +594,27 @@ object TargetBallDetector {
             )
             diag.summary.add(
                 "voteMin=$voteMin (frac=${f2(vFrac)}, asli=${f2(VOTE_MIN_FRACTION)}) " +
+                    "suara-dekat-sinar=${if (aimVoteOn) aimVoteMin.toString() else "-"} " +
+                    "(frac=${f2(aimVoteMinFraction)}) " +
                     "lewat-dekat=${if (skipNearRejectedEnabled) "ON" else "OFF"} " +
                     "relaks-sinar=${if (!aimOn) "tak-ada-stik" else if (aimRelaxEnabled) "ON" else "OFF"}"
             )
             if (aimOn) {
                 diag.summary.add(
-                    "dekat-sinar=${diag.aimNearCount} lolos-relaksasi=${accepted.count { it.relaxed }}" +
-                        (if (diag.aimNear.isEmpty()) "" else ": " + diag.aimNear.joinToString("; "))
+                    "dekat-sinar=${diag.aimNearCount} kandidat-suara-rendah=$aimVoteExtra " +
+                        "lolos-relaksasi=${accepted.count { it.relaxed }} " +
+                        "lolos-suara-rendah=${accepted.count { it.lowVote }}"
                 )
+                if (diag.aimNear.isNotEmpty()) {
+                    diag.summary.add("alasan dekat-sinar: " + diag.aimNear.joinToString("; "))
+                }
+                val lows = accepted.filter { it.lowVote }
+                if (lows.isNotEmpty()) {
+                    diag.summary.add(
+                        "diterima via suara-rendah: " +
+                            lows.joinToString("; ") { "(${it.x.toInt()},${it.y.toInt()}) s=${it.votePct}%" }
+                    )
+                }
             }
             for (a in accepted) diag.acceptedPts.add(Pair(a.x, a.y))
             flushDiag(
@@ -570,7 +623,9 @@ object TargetBallDetector {
                     "fg=$fgCount/$cells kontur=$contourCount kandidat=${candidates.size} voteMin=$voteMin " +
                     "dicek=$checks lewat-dekat-diterima=${diag.skipAcc} berhenti=$stopReason " +
                     "diterima=${accepted.size} relaksasi=${accepted.count { it.relaxed }} " +
-                    "frac=${f2(vFrac)} lewat-dekat=${if (skipNearRejectedEnabled) "ON" else "OFF"} " +
+                    "frac=${f2(vFrac)} aimVote=${if (aimVoteOn) aimVoteMin.toString() else "-"} " +
+                    "kandidat-suara-rendah=$aimVoteExtra lolos-suara-rendah=${accepted.count { it.lowVote }} " +
+                    "lewat-dekat=${if (skipNearRejectedEnabled) "ON" else "OFF"} " +
                     "alasan-ditolak=${diag.counts}",
                 accepted
             )
@@ -783,7 +838,12 @@ object TargetBallDetector {
         val voteFrac = min(1f, voteCount / fullVotes)
         val fillN = ((fill - FILL_CONF_BASE) / (1f - FILL_CONF_BASE)).coerceIn(0f, 1f)
         val conf = (0.5f * voteFrac + 0.3f * circularity + 0.2f * fillN).coerceIn(0f, 1f)
-        return Accepted(cxp, cyp, conf, look, relaxUsed || look.colorRelaxed)
+        return Accepted(
+            cxp, cyp, conf, look,
+            relaxUsed || look.colorRelaxed,
+            voteCount < sc.voteMin,
+            (100f * voteCount / fullVotes).toInt()
+        )
     }
 
     // =====================================================================================
@@ -1012,14 +1072,26 @@ object TargetBallDetector {
     }
 
     /** Titik (piksel frame) berada di depan bola putih dan dekat sinar bidik (jarak tegak lurus <= 2,5R). */
+    private fun isNearAimPx(
+        cueX: Float,
+        cueY: Float,
+        dx: Float,
+        dy: Float,
+        ballR: Float,
+        x: Float,
+        y: Float
+    ): Boolean {
+        val vx = x - cueX
+        val vy = y - cueY
+        val proj = vx * dx + vy * dy
+        if (proj <= ballR) return false
+        val perp = abs(vx * dy - vy * dx)
+        return perp <= AIM_NEAR_PERP_RADII * ballR
+    }
+
     private fun isNearAim(sc: Scan, x: Float, y: Float): Boolean {
         if (!sc.aimActive) return false
-        val vx = x - sc.cueX
-        val vy = y - sc.cueY
-        val proj = vx * sc.aimDx + vy * sc.aimDy
-        if (proj <= sc.ballR) return false
-        val perp = abs(vx * sc.aimDy - vy * sc.aimDx)
-        return perp <= AIM_NEAR_PERP_RADII * sc.ballR
+        return isNearAimPx(sc.cueX, sc.cueY, sc.aimDx, sc.aimDy, sc.ballR, x, y)
     }
 
     private fun nearAny(list: List<Pt>, x: Float, y: Float, minDist: Float): Boolean {
