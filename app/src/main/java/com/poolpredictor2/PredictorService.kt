@@ -1197,11 +1197,14 @@ class PredictorService : Service() {
         }
 
         // BUKAN putih: overlay ikut tertangkap capture, dan AimRefiner mencari garis putih bawaan game.
+        // BUKAN biru muda: hue-nya sama dengan kain (~200 derajat), sehingga piksel bola yang dilewati
+        // garis dianggap kain oleh TargetBallDetector dan bola itu tidak terdeteksi. Magenta (~313 derajat)
+        // jauh dari hue kain dan dari stik (cokelat).
         private val cueLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 5f
             strokeCap = Paint.Cap.ROUND
-            color = Color.rgb(120, 205, 255)
+            color = Color.rgb(255, 64, 200)
         }
 
         private val targetSolidPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
