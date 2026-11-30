@@ -1439,9 +1439,17 @@ class PredictorService : Service() {
                 tableBounds.bottom
             )
 
-            // Garis cue overlay SENGAJA tidak digambar. Game sudah punya garis putih sendiri, dan
-            // overlay ikut tertangkap capture: garis kita menumpuk di atas garis game sehingga
-            // AimRefiner tidak lagi melihat garis putih dan sudutnya jatuh kembali ke sudut stik.
+            // Garis cue: Cue Ball -> Ghost Ball.
+            // Tetap biru muda agar tidak terbaca sebagai garis putih panduan game oleh AimRefiner.
+            prediction.cueLine?.let { cueLine ->
+                canvas.drawLine(
+                    cueLine.start.x,
+                    cueLine.start.y,
+                    cueLine.end.x,
+                    cueLine.end.y,
+                    cueLinePaint
+                )
+            }
 
             if (OverlaySettings.ghostBall) {
                 prediction.ghostBallCenter?.let { ghost ->
