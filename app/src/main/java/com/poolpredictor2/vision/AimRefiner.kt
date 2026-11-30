@@ -27,8 +27,8 @@ object AimRefiner {
     private const val WHITE_MIN = 180          // kanal terendah (R,G,B) minimal segini
     private const val WHITE_SPREAD = 70        // selisih kanal tertinggi - terendah maksimal segini
     private const val GAP_LIMIT = 6            // putus lebih dari ini = garis berakhir
-    private const val MIN_HITS_WITH_HINT = 32  // garis min ~32 px (skala capture) kalau ada sudut stik
-    private const val MIN_HITS_GLOBAL = 40     // tanpa sudut stik: garis min ~40 px DAN harus unik
+    private const val MIN_HITS_WITH_HINT = 60  // garis min ~60 px; yang lebih pendek biasanya tick/pantulan ring game, bukan garis bidik
+    private const val MIN_HITS_GLOBAL = 60     // tanpa sudut stik: garis min ~60 px DAN harus unik
     private const val UNIQUE_EXCLUDE_DEG = 6.0 // puncak lain di luar +-6 derajat dianggap pesaing
     private const val WINDOW_DEG = 3.5
     private const val FINE_STEP_DEG = 0.1

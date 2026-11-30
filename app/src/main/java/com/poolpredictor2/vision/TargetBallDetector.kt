@@ -83,7 +83,7 @@ object TargetBallDetector {
     private const val MIN_SEPARATION_DIAMETERS = 0.90f
 
     // ---- Filter ----
-    private const val CUE_EXCLUSION_DIAMETERS = 1.6f
+    private const val CUE_EXCLUSION_DIAMETERS = 0.85f   // radius zona = 0,85 x 2R = 1,7R; bola yang menempel bola putih (jarak 2R) tetap terbaca
     private const val POCKET_REJECT_RADII = 1.7f         // rentang spesifikasi 1,5 - 1,8x radius bola
 
     // ---- Sampling ----
