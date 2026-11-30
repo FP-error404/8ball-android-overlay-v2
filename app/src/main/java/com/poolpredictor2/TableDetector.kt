@@ -1,6 +1,8 @@
 package com.poolpredictor2.vision
 
+import android.util.Log
 import java.nio.ByteBuffer
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -48,7 +50,45 @@ object TableDetector {
     private const val MIN_EDGE_SAMPLES = 5
     private const val RUN_LENGTH = 4
 
+    // ---- Stabilisasi batas meja ----
+    private const val STAB_TOL = 0.02f          // 2% dimensi frame (lebar utk kiri/kanan, tinggi utk atas/bawah)
+    private const val EXPAND_CONFIRM = 2        // deteksi berturut-turut agar pelebaran >STAB_TOL diterima
+    private const val SMOOTH_ALPHA = 0.5f       // penghalusan untuk pelebaran kecil (<= STAB_TOL)
+    private const val LOCK_RESET_MS = 5000L     // tanpa deteksi valid selama ini -> kunci dilepas
+
+    // ---- Log diagnostik (matikan dengan LOG_EDGE_RGB = false) ----
+    private const val LOG_TAG = "PP2_TABLE"
+    private const val LOG_EDGE_RGB = true
+    private const val LOG_MIN_GAP_MS = 3000L
+    private val SIDE = arrayOf("kiri", "atas", "kanan", "bawah")
+
+    // State kunci: hanya diakses dari detect() yang @Synchronized.
+    private val lockEdge = FloatArray(4)        // kiri, atas, kanan, bawah (relatif 0..1)
+    private val pendExpand = IntArray(4)
+    private var hasLock = false
+    private var lockFrameW = 0
+    private var lockFrameH = 0
+    private var lastValidMs = 0L
+    private var lastLogMs = 0L
+
+    /**
+     * Deteksi + stabilisasi. Signature tidak berubah, jadi pemanggil (PredictorService)
+     * tidak perlu diubah.
+     */
+    @Synchronized
     fun detect(
+        buf: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int
+    ): TableRegion? {
+        val raw = detectRaw(buf, width, height, rowStride, pixelStride)
+        return stabilize(raw, buf, width, height, rowStride, pixelStride)
+    }
+
+    /** Deteksi mentah satu frame (logika asli, tidak diubah). */
+    private fun detectRaw(
         buf: ByteBuffer,
         width: Int,
         height: Int,
@@ -236,6 +276,182 @@ object TableDetector {
             frameWidth = width,
             frameHeight = height
         )
+    }
+
+    /**
+     * Kunci batas meja per sisi.
+     *
+     * Untuk tiap sisi, "outward" = seberapa jauh hasil mentah lebih ke LUAR dari kunci
+     * (positif = melebar, negatif = menyempit), dalam fraksi frame.
+     * - outward <= 0           : tahan kunci (tidak ikut menyempit).
+     * - 0 < outward <= 2%      : haluskan ke arah hasil mentah.
+     * - outward > 2%           : tolak dulu; diterima setelah EXPAND_CONFIRM deteksi berturut-turut.
+     * Kunci dilepas bila ukuran frame berubah atau meja tidak terdeteksi > LOCK_RESET_MS.
+     */
+    private fun stabilize(
+        raw: TableRegion?,
+        buf: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int
+    ): TableRegion? {
+        val now = System.nanoTime() / 1_000_000L
+        if (hasLock && (width != lockFrameW || height != lockFrameH || now - lastValidMs > LOCK_RESET_MS)) {
+            hasLock = false
+            logLine("kunci dilepas (ukuran frame berubah atau meja hilang > ${LOCK_RESET_MS} ms)")
+        }
+        if (raw == null) return null
+        lastValidMs = now
+
+        val rawEdge = floatArrayOf(raw.left, raw.top, raw.right, raw.bottom)
+        if (!hasLock) {
+            for (i in 0..3) {
+                lockEdge[i] = rawEdge[i]
+                pendExpand[i] = 0
+            }
+            hasLock = true
+            lockFrameW = width
+            lockFrameH = height
+            logLine("kunci awal L/T/R/B px = ${edgePx(rawEdge, width, height)}")
+            return raw
+        }
+
+        val prevLock = lockEdge.copyOf()
+        val note = StringBuilder()
+        var deviated = false
+        for (i in 0..3) {
+            val outward = if (i < 2) lockEdge[i] - rawEdge[i] else rawEdge[i] - lockEdge[i]
+            if (abs(outward) > STAB_TOL) deviated = true
+            when {
+                outward <= 0f -> {
+                    pendExpand[i] = 0
+                    if (outward < -STAB_TOL) note.append(" [${SIDE[i]}: menyempit ditahan]")
+                }
+                outward <= STAB_TOL -> {
+                    lockEdge[i] += SMOOTH_ALPHA * (rawEdge[i] - lockEdge[i])
+                    pendExpand[i] = 0
+                }
+                else -> {
+                    pendExpand[i]++
+                    if (pendExpand[i] >= EXPAND_CONFIRM) {
+                        lockEdge[i] = rawEdge[i]
+                        pendExpand[i] = 0
+                        note.append(" [${SIDE[i]}: melebar diterima]")
+                    } else {
+                        note.append(" [${SIDE[i]}: melebar menunggu ${pendExpand[i]}/$EXPAND_CONFIRM]")
+                    }
+                }
+            }
+        }
+
+        // Pengaman: kalau kunci jadi tidak masuk akal, pakai hasil mentah dan mulai ulang.
+        if (lockEdge[2] <= lockEdge[0] || lockEdge[3] <= lockEdge[1]) {
+            for (i in 0..3) {
+                lockEdge[i] = rawEdge[i]
+                pendExpand[i] = 0
+            }
+            return raw
+        }
+
+        if (LOG_EDGE_RGB && deviated && now - lastLogMs >= LOG_MIN_GAP_MS) {
+            lastLogMs = now
+            logLine(
+                "tepi beda L/T/R/B px: mentah=${edgePx(rawEdge, width, height)} " +
+                    "kunci_lama=${edgePx(prevLock, width, height)} " +
+                    "kunci_baru=${edgePx(lockEdge, width, height)}$note"
+            )
+            for (i in 0..3) {
+                val outward = if (i < 2) prevLock[i] - rawEdge[i] else rawEdge[i] - prevLock[i]
+                if (abs(outward) > STAB_TOL) {
+                    logSideRgb(buf, width, height, rowStride, pixelStride, i, rawEdge, prevLock)
+                }
+            }
+        }
+
+        return raw.copy(
+            left = lockEdge[0],
+            top = lockEdge[1],
+            right = lockEdge[2],
+            bottom = lockEdge[3]
+        )
+    }
+
+    private fun edgePx(e: FloatArray, width: Int, height: Int): String =
+        "${(e[0] * width).toInt()}/${(e[1] * height).toInt()}/${(e[2] * width).toInt()}/${(e[3] * height).toInt()}"
+
+    /**
+     * Log RGB piksel di sekitar sisi yang berbeda (antara posisi mentah dan posisi kunci),
+     * di 3 baris/kolom. Format: posisi:(r,g,b)+ kalau lolos ambang kain, atau -BRGg kalau gagal
+     * (B: b < MIN_BLUE, R: b-r < MIN_B_MINUS_R, G: g-r < MIN_G_MINUS_R, g: b < g).
+     * Koordinat dalam piksel frame capture.
+     */
+    private fun logSideRgb(
+        buf: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        side: Int,
+        rawEdge: FloatArray,
+        prevLock: FloatArray
+    ) {
+        val scanAlongX = side == 0 || side == 2
+        val dim = if (scanAlongX) width else height
+        val rawPx = (rawEdge[side] * dim).toInt()
+        val lockPx = (prevLock[side] * dim).toInt()
+        val lo = max(0, min(rawPx, lockPx) - 4)
+        val hi = min(dim - 1, max(rawPx, lockPx) + 4)
+        val step = max(3, (hi - lo) / 12)
+
+        for (frac in floatArrayOf(0.3f, 0.5f, 0.7f)) {
+            val fixed = if (scanAlongX) {
+                ((prevLock[1] + (prevLock[3] - prevLock[1]) * frac) * height).toInt()
+            } else {
+                ((prevLock[0] + (prevLock[2] - prevLock[0]) * frac) * width).toInt()
+            }
+            val sb = StringBuilder()
+            var p = lo
+            while (p <= hi) {
+                val x = if (scanAlongX) p else fixed
+                val y = if (scanAlongX) fixed else p
+                sb.append(' ').append(p).append(':').append(rgbText(buf, width, height, rowStride, pixelStride, x, y))
+                p += step
+            }
+            logLine("RGB tepi ${SIDE[side]} (mentah=$rawPx kunci=$lockPx) @${if (scanAlongX) "y" else "x"}=$fixed:$sb")
+        }
+    }
+
+    private fun rgbText(
+        buf: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        x: Int,
+        y: Int
+    ): String {
+        if (x < 0 || y < 0 || x >= width || y >= height) return "(-)"
+        val idx = y * rowStride + x * pixelStride
+        if (idx < 0 || idx + 2 >= buf.limit()) return "(-)"
+        val r = buf.get(idx).toInt() and 0xFF
+        val g = buf.get(idx + 1).toInt() and 0xFF
+        val b = buf.get(idx + 2).toInt() and 0xFF
+        val flags = StringBuilder()
+        if (b < MIN_BLUE) flags.append('B')
+        if (b - r < MIN_B_MINUS_R) flags.append('R')
+        if (g - r < MIN_G_MINUS_R) flags.append('G')
+        if (b < g) flags.append('g')
+        return "($r,$g,$b)" + if (flags.isEmpty()) "+" else "-$flags"
+    }
+
+    private fun logLine(msg: String) {
+        if (!LOG_EDGE_RGB) return
+        try {
+            Log.d(LOG_TAG, msg)
+        } catch (_: RuntimeException) {
+            // lingkungan tanpa android.util.Log (mis. unit test JVM): abaikan
+        }
     }
 
     private fun median(values: MutableList<Int>): Int? {
