@@ -162,6 +162,13 @@ class PredictorService : Service() {
     // alasan terakhir garis target ada/tidak ada (untuk Mode Diagnostik)
     @Volatile private var lastGeomNote = ""
 
+    // ---- Diagnostik stik vs bola putih (hanya log + frame debug, tidak mengubah deteksi) ----
+    // jarak ujung stik terdeteksi ke tengah bola putih (px frame); NaN = ujung stik tak tersedia
+    @Volatile private var dbgStickDistPx = Float.NaN
+    // selisih tegak lurus: tengah bola putih terhadap sumbu stik (garis lewat ujung stik searah sudut bidik)
+    @Volatile private var dbgStickOffsetPx = Float.NaN
+    private var lastAimLogMs = 0L         // hanya diakses dari thread capture
+
     // ---- Pengunci garis: jangan bergoyang kalau pemain tidak menyentuh apa-apa ----
     private var lastLineMs = 0L                    // kapan sudut terakhir terbaca dari garis putih game
     private val aimDeadbandLineDeg = 0.4f          // selisih sudut (garis putih) di bawah ini = diam
@@ -579,6 +586,7 @@ class PredictorService : Service() {
                         } else {
                             stick
                         }
+                        updateStickCueDiag(finalStick, cue.x * img.width, cue.y * img.height)
                         handleStick(finalStick, refinedAngle != null)
                         stickNs = SystemClock.elapsedRealtimeNanos() - sStart
 
@@ -711,6 +719,8 @@ class PredictorService : Service() {
 
         val gen = targetGeneration
         val buffer: ByteBuffer = snap
+        // Sudut bidik terakhir: dipakai detektor untuk relaksasi filter khusus kandidat dekat sinar.
+        val aimHint: Float? = detectedAim?.aimAngleDeg
         targetBusy.set(true)
         try {
             exec.execute {
@@ -718,7 +728,7 @@ class PredictorService : Service() {
                 try {
                     val result: TargetBallResult? = try {
                         val raw = TargetBallDetector.detect(
-                            buffer, width, height, rowStride, pixelStride, table, cue
+                            buffer, width, height, rowStride, pixelStride, table, cue, aimHint
                         )
                         synchronized(trackerLock) { targetBallTracker.update(raw, uptime) }
                     } catch (_: Exception) {
@@ -780,7 +790,8 @@ class PredictorService : Service() {
             } else {
                 try {
                     debugScan = TargetBallDetector.debugScan(
-                        buf, width, height, rowStride, pixelStride, scanTable, scanCue
+                        buf, width, height, rowStride, pixelStride, scanTable, scanCue,
+                        detectedAim?.aimAngleDeg
                     )
                 } catch (e: Exception) {
                     scanNote = "scan bola gagal: ${e.javaClass.simpleName}"
@@ -879,6 +890,7 @@ class PredictorService : Service() {
         }
         val bottomLines = ArrayList<String>()
         bottomLines.add("merah=ditolak (alasan di label) abu=dilewati hijau=diterima scan kuning=tracker")
+        bottomLines.add(stickCueDiagText())
         if (scanNote != null) bottomLines.add(scanNote)
         if (scan != null) {
             val rejPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1006,6 +1018,52 @@ class PredictorService : Service() {
                 mainHandler.post { refreshStatus() }
             }
         }
+    }
+
+    /**
+     * Diagnostik stik vs bola putih. Garis bidik SELALU mulai dari tengah bola putih yang diterima;
+     * fungsi ini hanya mengukur seberapa jauh sumbu stik meleset dari tengah bola putih itu.
+     * Selisih > STICK_MISMATCH_PX dicatat sebagai "mismatch stik vs cue ball". Tidak mengubah deteksi.
+     */
+    private fun updateStickCueDiag(stick: StickState?, cueX: Float, cueY: Float) {
+        if (stick == null || (stick.tipX == 0f && stick.tipY == 0f)) {
+            dbgStickDistPx = Float.NaN
+            dbgStickOffsetPx = Float.NaN
+            return
+        }
+        val rad = Math.toRadians(stick.aimAngleDeg.toDouble())
+        val dirX = cos(rad).toFloat()
+        val dirY = sin(rad).toFloat()
+        val vx = cueX - stick.tipX
+        val vy = cueY - stick.tipY
+        val dist = hypot(vx, vy)
+        val offset = kotlin.math.abs(vx * dirY - vy * dirX)
+        dbgStickDistPx = dist
+        dbgStickOffsetPx = offset
+
+        val now = SystemClock.uptimeMillis()
+        if (now - lastAimLogMs >= 1000L) {
+            lastAimLogMs = now
+            val mismatch = offset > STICK_MISMATCH_PX
+            Log.d(
+                AIM_LOG_TAG,
+                "jarak stik ke cue ball=${"%.0f".format(dist)}px offset-sumbu=${"%.1f".format(offset)}px " +
+                    "voteMin=${TargetBallDetector.lastVoteMin} (frac=${"%.2f".format(TargetBallDetector.lastVoteMinFraction)})" +
+                    (if (mismatch) " | mismatch stik vs cue ball (selisih ${"%.1f".format(offset)}px > ${STICK_MISMATCH_PX.toInt()}px)" else "")
+            )
+        }
+    }
+
+    /** Teks diagnostik stik vs bola putih + voteMin yang dipakai, untuk baris bawah frame debug. */
+    private fun stickCueDiagText(): String {
+        val vm = "voteMin dipakai=${TargetBallDetector.lastVoteMin} (frac=${"%.2f".format(TargetBallDetector.lastVoteMinFraction)})"
+        val dist = dbgStickDistPx
+        val off = dbgStickOffsetPx
+        if (dist.isNaN() || off.isNaN()) {
+            return "stik: ujung tak tersedia (tak ada stik / sudut dari garis game) | $vm"
+        }
+        val mm = if (off > STICK_MISMATCH_PX) " | MISMATCH stik vs cue ball" else ""
+        return "jarak stik ke cue ball=${"%.0f".format(dist)}px offset-sumbu=${"%.1f".format(off)}px$mm | $vm"
     }
 
     private fun handleTargets(result: TargetBallResult?) {
@@ -1614,6 +1672,8 @@ class PredictorService : Service() {
     companion object {
         private const val COORD_LOG_TAG = "PP2_COORD"
         private const val TARGET_DETECT_INTERVAL_MS = 120L
+        private const val AIM_LOG_TAG = "PP2_AIM"
+        private const val STICK_MISMATCH_PX = 10f   // selisih sumbu stik vs tengah bola putih yang dianggap mismatch
 
         const val EXTRA_RESULT_CODE = "capture_result_code"
         const val EXTRA_RESULT_DATA = "capture_result_data"
