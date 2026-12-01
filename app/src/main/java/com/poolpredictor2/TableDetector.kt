@@ -40,6 +40,14 @@ object TableDetector {
     private const val MIN_B_MINUS_R = 50
     private const val MIN_G_MINUS_R = 25
 
+    // Warna kotak cyan overlay sendiri (ikut tertangkap capture, sekitar RGB 0,229,255) lolos tes kain di atas.
+    // Kalau kotak itu menyentuh UI biru (kotak avatar, tombol kanan-atas), overlay menyambung UI itu ke
+    // kain meja dan ROI melebar keluar meja. Piksel yang sangat cyan (R rendah, G tinggi, B hampir sama
+    // dengan G) bukan kain: kain asli selalu punya B jauh di atas G.
+    private const val CYAN_OVERLAY_MAX_R = 70
+    private const val CYAN_OVERLAY_MIN_G = 170
+    private const val CYAN_OVERLAY_MAX_B_MINUS_G = 35
+
     private const val MIN_ASPECT = 1.4f
     private const val MAX_ASPECT = 2.6f
     private const val MIN_WIDTH_FRACTION = 0.40f
@@ -103,10 +111,14 @@ object TableDetector {
             val r = buf.get(idx).toInt() and 0xFF
             val g = buf.get(idx + 1).toInt() and 0xFF
             val b = buf.get(idx + 2).toInt() and 0xFF
+            val isOverlayCyan = r < CYAN_OVERLAY_MAX_R &&
+                g > CYAN_OVERLAY_MIN_G &&
+                (b - g) < CYAN_OVERLAY_MAX_B_MINUS_G
             return b >= MIN_BLUE &&
                 (b - r) >= MIN_B_MINUS_R &&
                 (g - r) >= MIN_G_MINUS_R &&
-                b >= g
+                b >= g &&
+                !isOverlayCyan
         }
 
         fun runH(x: Int, y: Int, dir: Int): Boolean {
