@@ -13,6 +13,7 @@ object ShotGeometry {
     private const val POCKET_TOLERANCE_RADII = 1.2f
     private const val MAX_RAIL_BOUNCES = 5
     private const val EPSILON = 0.05f
+    private const val MIN_OVERRIDE_COS = 0.819f   // cos(35 derajat)
 
     data class Vec2(val x: Float, val y: Float) {
         operator fun plus(other: Vec2) = Vec2(x + other.x, y + other.y)
@@ -63,7 +64,12 @@ object ShotGeometry {
         tableBounds: TableBounds,
         ballRadius: Float,
         aimAngleRad: Float,
-        cuePower: Float
+        cuePower: Float,
+        // Arah bola target dari garis putih bawaan game (vektor satuan) dan posisi bola tempat garis itu
+        // terbaca. Dipakai hanya kalau bola target hasil hitungan sama dengan bola itu; kalau tidak
+        // (atau null) arah tetap dari hitungan ghost ball. Ghost 2R TIDAK berubah.
+        targetDirOverride: Vec2? = null,
+        targetDirOverrideAt: Vec2? = null
     ): ShotPredictionResult {
         val clampedPower = cuePower.coerceIn(0.05f, 1.0f)
         val aimDir = Vec2(cos(aimAngleRad), sin(aimAngleRad)).normalized()
@@ -107,7 +113,13 @@ object ShotGeometry {
         val impactNormal = (target.position - ghost).normalized()
         val correctedGhost = target.position - impactNormal * collisionRadius
         val cueLine = clipLineToBounds(cueBall.position, correctedGhost, tableBounds)
-        val initialDirection = impactNormal
+        val initialDirection = chooseTargetDirection(
+            computed = impactNormal,
+            targetPos = target.position,
+            stubDir = targetDirOverride,
+            stubAt = targetDirOverrideAt,
+            ballRadius = ballRadius
+        )
 
         val targetSegments = mutableListOf<LineSegment>()
         var position = target.position
@@ -187,6 +199,27 @@ object ShotGeometry {
             targetPathStatus = status,
             targetEndpoint = position
         )
+    }
+
+    /**
+     * Arah awal bola target. Garis putih bawaan game dihitung mesin game, jadi lebih akurat daripada
+     * arah (target - ghost) dari gambar. Dipakai hanya kalau:
+     * - posisi bola tempat garis itu terbaca <= 1,5 radius dari bola target hasil hitungan, dan
+     * - selisihnya dari arah hitungan <= sekitar 35 derajat (di luar itu hampir pasti salah baca).
+     */
+    private fun chooseTargetDirection(
+        computed: Vec2,
+        targetPos: Vec2,
+        stubDir: Vec2?,
+        stubAt: Vec2?,
+        ballRadius: Float
+    ): Vec2 {
+        if (stubDir == null || stubAt == null) return computed
+        val dir = stubDir.normalized()
+        if (dir.length() < 1e-5f) return computed
+        if ((targetPos - stubAt).length() > ballRadius * 1.5f) return computed
+        if (dir.dot(computed) < MIN_OVERRIDE_COS) return computed
+        return dir
     }
 
     private fun findNearestEvent(
