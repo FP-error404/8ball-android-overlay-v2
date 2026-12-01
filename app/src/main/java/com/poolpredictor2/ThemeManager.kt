@@ -23,15 +23,28 @@ class ThemeManager(private val context: Context) {
         val danger: Int = Color.parseColor("#FF1E2D")
     )
 
+    // Key tema yang aktif sekarang, biar bisa di-switch dari Launcher / Service
+    private var currentKey: String = "blood_moon"
+
+    // Ini yang dicari PredictorService.kt:1325 -> themeManager.currentTheme
+    var currentTheme: OverlayTheme = defaultBloodMoon()
+        private set
+
+    init {
+        // Pas pertama dibuat, langsung load yang active_theme di themes.json
+        currentTheme = loadActiveTheme()
+    }
+
     fun loadActiveTheme(): OverlayTheme {
         return try {
             val raw = context.assets.open("themes.json").bufferedReader().use { it.readText() }
             val root = JSONObject(raw)
             val activeKey = root.optString("active_theme", "blood_moon")
+            currentKey = activeKey
             val themesObj = root.optJSONObject("themes")
             val obj = themesObj?.optJSONObject(activeKey) ?: themesObj?.optJSONObject("blood_moon")
             if (obj != null) {
-                OverlayTheme(
+                val t = OverlayTheme(
                     name = obj.optString("name", "Blood Moon"),
                     background = parseColorOr(obj, "background", "#0A0000"),
                     panel = parseColorOr(obj, "panel", "#160406"),
@@ -43,13 +56,70 @@ class ThemeManager(private val context: Context) {
                     textSecondary = parseColorOr(obj, "text_secondary", "#B3999E"),
                     textDisabled = parseColorOr(obj, "text_disabled", "#6E585D")
                 )
+                currentTheme = t
+                t
             } else {
-                defaultBloodMoon()
+                val t = defaultBloodMoon()
+                currentTheme = t
+                t
             }
         } catch (_: Throwable) {
-            defaultBloodMoon()
+            val t = defaultBloodMoon()
+            currentTheme = t
+            t
         }
     }
+
+    // Ini yang dicari LauncherActivity + PredictorService -> switchTheme(...)
+    // Support 3 cara panggil biar gak error lagi:
+    // switchTheme("obsidian_stealth"), switchTheme(themeObj), switchTheme() buat toggle
+    fun switchTheme(themeKey: String): OverlayTheme {
+        return try {
+            val raw = context.assets.open("themes.json").bufferedReader().use { it.readText() }
+            val root = JSONObject(raw)
+            val themesObj = root.optJSONObject("themes")
+            val obj = themesObj?.optJSONObject(themeKey) ?: themesObj?.optJSONObject("blood_moon")
+            if (obj != null) {
+                val t = OverlayTheme(
+                    name = obj.optString("name", "Blood Moon"),
+                    background = parseColorOr(obj, "background", "#0A0000"),
+                    panel = parseColorOr(obj, "panel", "#160406"),
+                    panelSecondary = parseColorOr(obj, "panelSecondary", "#22060A"),
+                    accent = parseColorOr(obj, "accent", "#8A0314"),
+                    highlight = parseColorOr(obj, "highlight", "#FF1E2D"),
+                    border = parseColorOr(obj, "border", "#5C0914"),
+                    textPrimary = parseColorOr(obj, "text_primary", "#F7ECEE"),
+                    textSecondary = parseColorOr(obj, "text_secondary", "#B3999E"),
+                    textDisabled = parseColorOr(obj, "text_disabled", "#6E585D")
+                )
+                currentKey = themeKey
+                currentTheme = t
+                // Simpan pilihan biar gak balik ke blood_moon pas app di-restart
+                try {
+                    context.getSharedPreferences("poolpredictor_theme", Context.MODE_PRIVATE)
+                        .edit().putString("active_theme", themeKey).apply()
+                } catch (_: Throwable) {}
+                t
+            } else {
+                currentTheme
+            }
+        } catch (_: Throwable) {
+            currentTheme
+        }
+    }
+
+    fun switchTheme(theme: OverlayTheme): OverlayTheme {
+        currentTheme = theme
+        return theme
+    }
+
+    fun switchTheme(): OverlayTheme {
+        // Kalo dipanggil tanpa argumen, toggle blood_moon <-> obsidian_stealth
+        val next = if (currentKey == "blood_moon") "obsidian_stealth" else "blood_moon"
+        return switchTheme(next)
+    }
+
+    fun getCurrentKey(): String = currentKey
 
     private fun parseColorOr(obj: JSONObject, key: String, fallbackHex: String): Int {
         val hex = obj.optString(key, fallbackHex)
