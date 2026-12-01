@@ -4,104 +4,72 @@ import android.content.Context
 import android.graphics.Color
 import org.json.JSONObject
 
-/**
- * Mengelola tema UI overlay secara dinamis dari file JSON (assets/themes.json).
- * Warna semantik UI dibaca dari theme; fallback internal hanya dipakai jika asset gagal.
- */
 class ThemeManager(private val context: Context) {
 
     data class OverlayTheme(
-        val id: String,
         val name: String,
         val background: Int,
         val panel: Int,
+        val panelSecondary: Int,
         val accent: Int,
         val highlight: Int,
+        val border: Int,
         val textPrimary: Int,
         val textSecondary: Int,
-        val panelSecondary: Int,
-        val border: Int,
         val textDisabled: Int,
-        val success: Int,
-        val warning: Int,
-        val danger: Int,
-        val trackOff: Int
+        val trackOff: Int = Color.parseColor("#070203"),
+        val success: Int = Color.parseColor("#2EE66B"),
+        val warning: Int = Color.parseColor("#FFB300"),
+        val danger: Int = Color.parseColor("#FF1E2D")
     )
 
-    private val themesMap = mutableMapOf<String, OverlayTheme>()
-    var currentTheme: OverlayTheme
-        private set
-
-    init {
-        loadFromAssets("themes.json")
-        currentTheme = themesMap.values.firstOrNull() ?: createFallbackTheme()
-    }
-
-    fun loadFromAssets(assetFileName: String) {
-        val jsonString = context.assets.open(assetFileName).bufferedReader().use { it.readText() }
-        parseJson(jsonString)
-    }
-
-    fun parseJson(jsonString: String) {
-        val root = JSONObject(jsonString)
-        val activeId = root.optString("active_theme", "blood_moon")
-        val themesObj = root.getJSONObject("themes")
-
-        themesMap.clear()
-        val keys = themesObj.keys()
-        while (keys.hasNext()) {
-            val key = keys.next()
-            val item = themesObj.getJSONObject(key)
-            val theme = OverlayTheme(
-                id = key,
-                name = item.getString("name"),
-                background = Color.parseColor(item.getString("background")),
-                panel = Color.parseColor(item.getString("panel")),
-                accent = Color.parseColor(item.getString("accent")),
-                highlight = Color.parseColor(item.getString("highlight")),
-                textPrimary = Color.parseColor(item.optString("text_primary", "#FFFFFF")),
-                textSecondary = Color.parseColor(item.optString("text_secondary", "#CCCCCC")),
-                panelSecondary = Color.parseColor(item.optString("panelSecondary", item.optString("panel", "#171014"))),
-                border = Color.parseColor(item.optString("border", item.optString("accent", "#B00020"))),
-                textDisabled = Color.parseColor(item.optString("text_disabled", "#665A5F")),
-                success = Color.parseColor(item.optString("success", "#2EE66B")),
-                warning = Color.parseColor(item.optString("warning", "#FFC107")),
-                danger = Color.parseColor(item.optString("danger", "#FF2E2E")),
-                trackOff = Color.parseColor(item.optString("track_off", "#4A3E43"))
-            )
-            themesMap[key] = theme
-        }
-
-        themesMap[activeId]?.let {
-            currentTheme = it
+    fun loadActiveTheme(): OverlayTheme {
+        return try {
+            val raw = context.assets.open("themes.json").bufferedReader().use { it.readText() }
+            val root = JSONObject(raw)
+            val activeKey = root.optString("active_theme", "blood_moon")
+            val themesObj = root.optJSONObject("themes")
+            val obj = themesObj?.optJSONObject(activeKey) ?: themesObj?.optJSONObject("blood_moon")
+            if (obj != null) {
+                OverlayTheme(
+                    name = obj.optString("name", "Blood Moon"),
+                    background = parseColorOr(obj, "background", "#0A0000"),
+                    panel = parseColorOr(obj, "panel", "#160406"),
+                    panelSecondary = parseColorOr(obj, "panelSecondary", "#22060A"),
+                    accent = parseColorOr(obj, "accent", "#8A0314"),
+                    highlight = parseColorOr(obj, "highlight", "#FF1E2D"),
+                    border = parseColorOr(obj, "border", "#5C0914"),
+                    textPrimary = parseColorOr(obj, "text_primary", "#F7ECEE"),
+                    textSecondary = parseColorOr(obj, "text_secondary", "#B3999E"),
+                    textDisabled = parseColorOr(obj, "text_disabled", "#6E585D")
+                )
+            } else {
+                defaultBloodMoon()
+            }
+        } catch (_: Throwable) {
+            defaultBloodMoon()
         }
     }
 
-    fun switchTheme(themeId: String): Boolean {
-        val selected = themesMap[themeId] ?: return false
-        currentTheme = selected
-        return true
+    private fun parseColorOr(obj: JSONObject, key: String, fallbackHex: String): Int {
+        val hex = obj.optString(key, fallbackHex)
+        return try {
+            Color.parseColor(hex)
+        } catch (_: IllegalArgumentException) {
+            Color.parseColor(fallbackHex)
+        }
     }
 
-    fun getAvailableThemes(): List<OverlayTheme> = themesMap.values.toList()
-
-    private fun createFallbackTheme(): OverlayTheme {
-        return OverlayTheme(
-            id = "blood_moon",
-            name = "Blood Moon",
-            background = Color.parseColor("#0B080A"),
-            panel = Color.parseColor("#171014"),
-            accent = Color.parseColor("#B00020"),
-            highlight = Color.parseColor("#FF1744"),
-            textPrimary = Color.parseColor("#F5EEF0"),
-            textSecondary = Color.parseColor("#A8999E"),
-            panelSecondary = Color.parseColor("#21151A"),
-            border = Color.parseColor("#49101D"),
-            textDisabled = Color.parseColor("#665A5F"),
-            success = Color.parseColor("#2EE66B"),
-            warning = Color.parseColor("#FFC107"),
-            danger = Color.parseColor("#FF2E2E"),
-            trackOff = Color.parseColor("#4A3E43")
-        )
-    }
+    private fun defaultBloodMoon() = OverlayTheme(
+        name = "Blood Moon",
+        background = Color.parseColor("#0A0000"),
+        panel = Color.parseColor("#160406"),
+        panelSecondary = Color.parseColor("#22060A"),
+        accent = Color.parseColor("#8A0314"),
+        highlight = Color.parseColor("#FF1E2D"),
+        border = Color.parseColor("#5C0914"),
+        textPrimary = Color.parseColor("#F7ECEE"),
+        textSecondary = Color.parseColor("#B3999E"),
+        textDisabled = Color.parseColor("#6E585D")
+    )
 }
