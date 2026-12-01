@@ -1,5 +1,6 @@
 package com.poolpredictor2.geometry
 
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -25,8 +26,22 @@ import kotlin.math.sqrt
  * foto 4 ungu ke kanan). v2 snap kalo pocket masih dalam 15 derajat dari arah
  * target, garis ke-2 dibelokin ke tengah pocket. Ghost juga dipastiin nempel
  * pas di pinggir bola.
+ *
+ * PERBAIKAN v3 - GARIS TARGET JUJUR (tanpa snap):
+ * Snap 15 derajat bikin garis menunjukkan "masuk" padahal bola jalan lurus sesuai arah
+ * tumbukan asli dan kena rahang pocket (15 derajat di jarak 300 px = sekitar 80 px,
+ * sedangkan toleransi pocket cuma sekitar 13 px). v3: garis ke-2 SELALU lurus sesuai arah
+ * asli (ghost -> tengah target). Garis berhenti di pocket hanya kalau jalur aslinya lewat
+ * dalam POCKET_TOLERANCE_RADII * radius bola (sekitar 13 px) dari tengah pocket. Kalau tidak,
+ * garis terus lurus (sampai habis power / batas meja) dan jelas kelihatan meleset.
  */
 object ShotGeometry {
+
+    /**
+     * Toleransi jarak tegak lurus jalur bola ke TENGAH pocket (kali radius bola) supaya dianggap masuk.
+     * Lubang pocket ukur sekitar 24 px, bola 11 px -> pusat bola boleh meleset sekitar 13 px (= 1,2R).
+     */
+    private const val POCKET_TOLERANCE_RADII = 1.2f
 
     data class Vec2(val x: Float, val y: Float) {
         operator fun plus(other: Vec2) = Vec2(x + other.x, y + other.y)
@@ -147,8 +162,9 @@ object ShotGeometry {
         val cutEfficiency = max(0.15f, aimDir.dot(impactNormal))
         val remainingDistance = (maxEnergyDistance - closestHitDist) * cutEfficiency
 
-        // Pocket snap pake sudut: kalo ada pocket dalam 15 derajat, belokin ke pocket itu.
-        val snap = resolvePocketSnap(
+        // Garis target SELALU lurus sesuai arah tumbukan asli (tidak dibengkokkan ke pocket).
+        // Panjangnya berhenti di pocket hanya kalau jalur aslinya memang masuk pocket.
+        val targetDist = resolveTargetDistance(
             targetPos = hitTargetBall.position,
             targetDir = impactNormal,
             pockets = pockets,
@@ -156,7 +172,7 @@ object ShotGeometry {
             ballRadius = ballRadius
         )
 
-        val rawTargetEnd = hitTargetBall.position + (snap.dir * snap.dist)
+        val rawTargetEnd = hitTargetBall.position + (impactNormal * targetDist)
         val clippedTargetLine = clipLineToBounds(hitTargetBall.position, rawTargetEnd, tableBounds)
 
         return ShotPredictionResult(
@@ -167,61 +183,52 @@ object ShotGeometry {
         )
     }
 
-    private data class PocketSnap(val dir: Vec2, val dist: Float)
-
     /**
-     * Cari pocket yang paling searah sama arah target.
-     * Kalo pocket terbaik masih dalam 15 derajat, snap ke pocket itu:
-     * arah diganti ke arah pocket, jarak = jarak ke pocket.
-     * Kalo gak ada yang dalam 15 derajat, balik ke arah asli + jarak power.
+     * Panjang garis target. Arah TIDAK diubah (selalu arah tumbukan asli).
+     * Kalau jalur lurus bola lewat dalam POCKET_TOLERANCE_RADII * radius dari tengah sebuah pocket,
+     * garis berhenti di pocket itu (pocket terdekat di sepanjang jalur). Kalau tidak ada, garis
+     * terus lurus sepanjang sisa power (nanti di-clip ke batas meja) sehingga meleset kelihatan jelas.
      */
-    private fun resolvePocketSnap(
+    private fun resolveTargetDistance(
         targetPos: Vec2,
         targetDir: Vec2,
         pockets: List<Vec2>,
         maxAllowedDist: Float,
         ballRadius: Float
-    ): PocketSnap {
-        val maxAngleDeg = 15f
-        val maxAngleRad = Math.toRadians(maxAngleDeg.toDouble()).toFloat()
-        val cosThreshold = cos(maxAngleRad)
+    ): Float {
+        val tolerance = POCKET_TOLERANCE_RADII * ballRadius
 
-        var bestPocket: Vec2? = null
         var bestProj = Float.MAX_VALUE
-        var bestCos = -1f
+        var found = false
 
         for (pocket in pockets) {
             val toPocket = pocket - targetPos
-            val distToPocket = toPocket.length()
-            if (distToPocket < 1e-5f) continue
-            val toPocketNorm = toPocket.normalized()
+            if (toPocket.length() < 1e-5f) continue
+
+            // proj = jarak sepanjang jalur sampai titik terdekat ke tengah pocket (harus di depan bola).
             val proj = toPocket.dot(targetDir)
             if (proj <= 0f) continue
 
-            // cos sudut antara arah target sama arah ke pocket. 1 = pas, 0.965 = 15 derajat.
-            val cosAngle = targetDir.dot(toPocketNorm)
-            if (cosAngle < cosThreshold) continue
+            // perp = jarak tegak lurus tengah pocket ke jalur lurus bola.
+            val perp = abs(targetDir.x * toPocket.y - targetDir.y * toPocket.x)
+            if (perp > tolerance) continue
 
-            // Utamain yang paling searah (cos paling gede), kalo cos sama, yang paling deket.
-            if (cosAngle > bestCos + 0.001f || (cosAngle > bestCos - 0.001f && proj < bestProj)) {
-                bestCos = cosAngle
-                bestPocket = pocket
+            if (proj < bestProj) {
                 bestProj = proj
+                found = true
             }
         }
 
-        if (bestPocket != null) {
-            val snapDir = (bestPocket - targetPos).normalized()
-            // Kalo power lu kurang buat sampe pocket, jangan dipaksa sampe pocket, berhenti sesuai power.
-            // Tapi kasih toleransi 1.25x biar yang powernya udah hampir cukup tetep nyampe ke lubang.
-            val snapDist = minOf(bestProj, maxAllowedDist * 1.25f)
-            // Kalo pocket-nya jauh banget di luar jangkauan power (misal power kecil banget), jangan snap.
-            if (bestProj <= maxAllowedDist * 1.25f + ballRadius) {
-                return PocketSnap(dir = snapDir, dist = snapDist)
+        if (found) {
+            // Kalo power kurang buat sampe pocket, jangan dipaksa sampe pocket, berhenti sesuai power.
+            // Toleransi 1.25x biar yang powernya udah hampir cukup tetep nyampe ke lubang.
+            val reach = maxAllowedDist * 1.25f
+            if (bestProj <= reach + ballRadius) {
+                return minOf(bestProj, reach)
             }
         }
-        // Gak ada pocket yang searah: garis jalan lurus sesuai fisika, berhenti sesuai power.
-        return PocketSnap(dir = targetDir, dist = maxAllowedDist)
+        // Tidak masuk pocket: garis jalan lurus sesuai fisika, berhenti sesuai power.
+        return maxAllowedDist
     }
 
     private fun isPointInsideBounds(p: Vec2, b: TableBounds): Boolean {
