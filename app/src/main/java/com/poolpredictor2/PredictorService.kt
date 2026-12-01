@@ -637,7 +637,7 @@ class PredictorService : Service() {
                                 if (pred.targetBallNumber == null) {
                                     lastGeomNote = "tak kena bola"
                                     logMiss("TARGET_MISS")
-                                } else if (pred.targetLine == null) {
+                                } else if (pred.targetLine.isEmpty()) {
                                     val maxEnergyDist = bounds.diagonal * 1.35f *
                                         (OverlaySettings.cuePower.coerceIn(0.05f, 1.0f).let { p ->
                                             p * p * 0.85f + p * 0.15f
@@ -1286,6 +1286,15 @@ class PredictorService : Service() {
             color = Color.WHITE
         }
 
+        private val targetEndpointFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+
+        private val targetEndpointOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+        }
+
         private val ghostBallPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 3f
@@ -1597,60 +1606,48 @@ class PredictorService : Service() {
             }
 
             val targetNum = prediction.targetBallNumber
-            val targetLine = prediction.targetLine
-            if (OverlaySettings.ghostBall && targetNum != null && targetLine != null) {
+            val targetLines = prediction.targetLine
+            if (OverlaySettings.ghostBall && targetNum != null && targetLines.isNotEmpty()) {
                 val appearance = appearances?.get(targetNum)
-                if (appearance != null) {
-                    val targetColor = appearance.colorArgb
-                    val r = Color.red(targetColor)
-                    val g = Color.green(targetColor)
-                    val b = Color.blue(targetColor)
-                    val isDark = (r + g + b) < 120
+                val targetColor = appearance?.colorArgb
+                    ?: Color.parseColor(Config.getBallVisualStyle(targetNum).colorHex)
+                val r = Color.red(targetColor)
+                val g = Color.green(targetColor)
+                val b = Color.blue(targetColor)
+                val isDark = (r + g + b) < 120
+
+                targetSolidPaint.color = targetColor
+                for (segment in targetLines) {
                     if (isDark) {
                         canvas.drawLine(
-                            targetLine.start.x,
-                            targetLine.start.y,
-                            targetLine.end.x,
-                            targetLine.end.y,
+                            segment.start.x, segment.start.y,
+                            segment.end.x, segment.end.y,
                             targetDarkOutlinePaint
                         )
                     }
-                    targetSolidPaint.color = targetColor
                     canvas.drawLine(
-                        targetLine.start.x,
-                        targetLine.start.y,
-                        targetLine.end.x,
-                        targetLine.end.y,
+                        segment.start.x, segment.start.y,
+                        segment.end.x, segment.end.y,
                         targetSolidPaint
                     )
-                    if (appearance.pattern == TargetBallPattern.STRIPE) {
+                    if (appearance?.pattern == TargetBallPattern.STRIPE) {
                         canvas.drawLine(
-                            targetLine.start.x,
-                            targetLine.start.y,
-                            targetLine.end.x,
-                            targetLine.end.y,
+                            segment.start.x, segment.start.y,
+                            segment.end.x, segment.end.y,
                             targetStripeOverlayPaint
                         )
                     }
-                } else {
-                    val ballStyle = Config.getBallVisualStyle(targetNum)
-                    targetSolidPaint.color = Color.parseColor(ballStyle.colorHex)
-                    canvas.drawLine(
-                        targetLine.start.x,
-                        targetLine.start.y,
-                        targetLine.end.x,
-                        targetLine.end.y,
-                        targetSolidPaint
-                    )
-                    if (ballStyle.isStripe) {
-                        canvas.drawLine(
-                            targetLine.start.x,
-                            targetLine.start.y,
-                            targetLine.end.x,
-                            targetLine.end.y,
-                            targetStripeOverlayPaint
-                        )
-                    }
+                }
+
+                // Marker hanya untuk ujung Garis 2; diameternya sama dengan bola (2R).
+                prediction.targetEndpoint?.let { endpoint ->
+                    val markerRadius = TargetBallDetector.BALL_TABLE_FRACTION * tableBounds.width
+                    targetEndpointFillPaint.color = targetColor
+                    targetEndpointOutlinePaint.color = if (
+                        prediction.targetPathStatus == ShotGeometry.TargetPathStatus.VALID_POCKET
+                    ) Color.rgb(0, 230, 118) else Color.RED
+                    canvas.drawCircle(endpoint.x, endpoint.y, markerRadius, targetEndpointFillPaint)
+                    canvas.drawCircle(endpoint.x, endpoint.y, markerRadius, targetEndpointOutlinePaint)
                 }
             }
 
