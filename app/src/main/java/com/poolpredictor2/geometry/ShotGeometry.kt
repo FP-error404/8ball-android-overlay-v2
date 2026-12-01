@@ -1,91 +1,60 @@
 package com.poolpredictor2.geometry
 
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/**
- * Mesin kalkulasi geometri tembakan 8-Ball Pool (Android Overlay).
- *
- * ATURAN MUTLAK:
- * 1. Hanya menghasilkan maksimal 2 segmen garis:
- *    - Line 1: Cue Ball -> Titik Tumbukan (Ghost Ball)
- *    - Line 2: Target Ball -> Arah Pocket
- * 2. Panjang garis dipengaruhi langsung oleh nilai cuePower (0.0f - 1.0f).
- *    - Power kecil = garis berhenti di tengah jalan sebelum mencapai target/pocket.
- *    - Power cukup = garis penuh sampai titik tumbukan / pocket.
- * 3. Semua koordinat garis di-clip ketat di dalam batas meja (TableBounds).
- *
- * PERBAIKAN v2 - POCKET SNAP SUDUT:
- * v1 cuma snap kalo garis target lewat pocket dalam 1.4*radius. Meleset 3 derajat
- * aja langsung gagal, garis ke-2 lari ke pinggir meja (foto 2 hijau ke atas,
- * foto 4 ungu ke kanan). v2 snap kalo pocket masih dalam 15 derajat dari arah
- * target, garis ke-2 dibelokin ke tengah pocket. Ghost juga dipastiin nempel
- * pas di pinggir bola.
- *
- * PERBAIKAN v3 - GARIS TARGET JUJUR (tanpa snap):
- * Snap 15 derajat bikin garis menunjukkan "masuk" padahal bola jalan lurus sesuai arah
- * tumbukan asli dan kena rahang pocket (15 derajat di jarak 300 px = sekitar 80 px,
- * sedangkan toleransi pocket cuma sekitar 13 px). v3: garis ke-2 SELALU lurus sesuai arah
- * asli (ghost -> tengah target). Garis berhenti di pocket hanya kalau jalur aslinya lewat
- * dalam POCKET_TOLERANCE_RADII * radius bola (sekitar 13 px) dari tengah pocket. Kalau tidak,
- * garis terus lurus (sampai habis power / batas meja) dan jelas kelihatan meleset.
- */
+/** Geometri dua garis prediksi. Garis target dapat terdiri dari beberapa segmen kontinu. */
 object ShotGeometry {
-
-    /**
-     * Toleransi jarak tegak lurus jalur bola ke TENGAH pocket (kali radius bola) supaya dianggap masuk.
-     * Lubang pocket ukur sekitar 24 px, bola 11 px -> pusat bola boleh meleset sekitar 13 px (= 1,2R).
-     */
     private const val POCKET_TOLERANCE_RADII = 1.2f
+    private const val MAX_RAIL_BOUNCES = 5
+    private const val EPSILON = 0.05f
 
     data class Vec2(val x: Float, val y: Float) {
         operator fun plus(other: Vec2) = Vec2(x + other.x, y + other.y)
         operator fun minus(other: Vec2) = Vec2(x - other.x, y - other.y)
         operator fun times(scalar: Float) = Vec2(x * scalar, y * scalar)
-
         fun length(): Float = hypot(x, y)
-
         fun normalized(): Vec2 {
             val len = length()
             return if (len > 1e-5f) Vec2(x / len, y / len) else Vec2(0f, 0f)
         }
-
         fun dot(other: Vec2): Float = x * other.x + y * other.y
     }
 
-    data class LineSegment(
-        val start: Vec2,
-        val end: Vec2
-    )
+    data class LineSegment(val start: Vec2, val end: Vec2)
 
-    data class TableBounds(
-        val left: Float,
-        val top: Float,
-        val right: Float,
-        val bottom: Float
-    ) {
+    data class TableBounds(val left: Float, val top: Float, val right: Float, val bottom: Float) {
         val width: Float get() = right - left
         val height: Float get() = bottom - top
         val diagonal: Float get() = hypot(width, height)
     }
 
-    data class BallState(
-        val number: Int,
-        val position: Vec2,
-        val isPocketed: Boolean = false
-    )
+    data class BallState(val number: Int, val position: Vec2, val isPocketed: Boolean = false)
+
+    enum class TargetPathStatus {
+        VALID_POCKET,
+        BLOCKED_BY_BALL,
+        BLOCKED_BY_RAIL,
+        PATH_LIMIT_REACHED,
+        MAX_BOUNCES_REACHED
+    }
 
     data class ShotPredictionResult(
-        val cueLine: LineSegment?,        // Garis 1: Cue -> Ghost Ball (warna putih)
-        val ghostBallCenter: Vec2?,       // Posisi ghost ball saat tumbukan
-        val targetBallNumber: Int?,       // Nomor bola target (1..15) untuk pewarnaan garis 2
-        val targetLine: LineSegment?      // Garis 2: Target Ball -> Pocket (warna sesuai bola)
+        val cueLine: LineSegment?,
+        val ghostBallCenter: Vec2?,
+        val targetBallNumber: Int?,
+        val targetLine: List<LineSegment>,
+        val targetPathStatus: TargetPathStatus?,
+        val targetEndpoint: Vec2?
     )
+
+    private enum class EventType { POCKET, RAIL, BALL }
+    private data class Event(val distance: Float, val type: EventType, val point: Vec2, val normal: Vec2? = null, val ball: BallState? = null)
 
     fun calculateShot(
         cueBall: BallState,
@@ -98,158 +67,212 @@ object ShotGeometry {
     ): ShotPredictionResult {
         val clampedPower = cuePower.coerceIn(0.05f, 1.0f)
         val aimDir = Vec2(cos(aimAngleRad), sin(aimAngleRad)).normalized()
+        // Pertahankan model jarak cue yang sudah ada; batas simulasi Garis 2 memakai diagonal meja.
+        val maxCueDistance = tableBounds.diagonal * 1.35f *
+            (clampedPower * clampedPower * 0.85f + clampedPower * 0.15f)
+        val collisionRadius = ballRadius * 2f
 
-        val maxEnergyDistance = tableBounds.diagonal * 1.35f * (clampedPower * clampedPower * 0.85f + clampedPower * 0.15f)
-
-        val collisionRadius = ballRadius * 2.0f
         var closestHitDist = Float.MAX_VALUE
         var hitTargetBall: BallState? = null
-        var ghostCenter: Vec2? = null
-
         for (ball in objectBalls) {
             if (ball.isPocketed || ball.number == 0) continue
-
             val toBall = ball.position - cueBall.position
-            val proj = toBall.dot(aimDir)
-            if (proj <= 0f) continue
+            val projection = toBall.dot(aimDir)
+            if (projection <= 0f) continue
+            val perpendicularSq = max(0f, toBall.dot(toBall) - projection * projection)
+            if (perpendicularSq >= collisionRadius * collisionRadius) continue
+            val offset = sqrt(collisionRadius * collisionRadius - perpendicularSq)
+            val hitDistance = projection - offset
+            if (hitDistance > 0f && hitDistance < closestHitDist) {
+                closestHitDist = hitDistance
+                hitTargetBall = ball
+            }
+        }
 
-            val perpDistSq = toBall.dot(toBall) - proj * proj
-            val minHitDistSq = collisionRadius * collisionRadius
+        val target = hitTargetBall
+        if (target == null) {
+            return ShotPredictionResult(
+                clipLineToBounds(cueBall.position, cueBall.position + aimDir * maxCueDistance, tableBounds),
+                null, null, emptyList(), null, null
+            )
+        }
+        if (maxCueDistance <= closestHitDist) {
+            return ShotPredictionResult(
+                clipLineToBounds(cueBall.position, cueBall.position + aimDir * maxCueDistance, tableBounds),
+                null, null, emptyList(), null, null
+            )
+        }
 
-            if (perpDistSq < minHitDistSq) {
-                val offset = sqrt(max(0f, minHitDistSq - perpDistSq))
-                val impactDist = proj - offset
-                if (impactDist > 0f && impactDist < closestHitDist) {
-                    closestHitDist = impactDist
-                    hitTargetBall = ball
-                    ghostCenter = cueBall.position + (aimDir * impactDist)
+        val ghost = cueBall.position + aimDir * closestHitDist
+        val impactNormal = (target.position - ghost).normalized()
+        val correctedGhost = target.position - impactNormal * collisionRadius
+        val cueLine = clipLineToBounds(cueBall.position, correctedGhost, tableBounds)
+        val initialDirection = impactNormal
+
+        val targetSegments = mutableListOf<LineSegment>()
+        var position = target.position
+        var direction = initialDirection
+        var distanceRemaining = tableBounds.diagonal.coerceAtLeast(0f)
+        var railBounces = 0
+        var status: TargetPathStatus = TargetPathStatus.PATH_LIMIT_REACHED
+        var finished = false
+
+        while (!finished && distanceRemaining > EPSILON) {
+            val event = findNearestEvent(
+                position, direction, objectBalls, target.number, pockets,
+                tableBounds, ballRadius
+            )
+
+            if (event == null || event.distance > distanceRemaining) {
+                val end = position + direction * distanceRemaining
+                addSegment(targetSegments, position, end)
+                position = end
+                distanceRemaining = 0f
+                status = TargetPathStatus.PATH_LIMIT_REACHED
+                break
+            }
+
+            val travel = event.distance.coerceAtLeast(0f)
+            addSegment(targetSegments, position, event.point)
+            distanceRemaining -= travel
+            position = event.point
+
+            when (event.type) {
+                EventType.POCKET -> {
+                    // Marker sengaja berada di pusat pocket, bukan di titik masuk capture radius.
+                    position = event.point
+                    status = TargetPathStatus.VALID_POCKET
+                    finished = true
+                }
+                EventType.RAIL -> {
+                    val normal = event.normal ?: Vec2(0f, 0f)
+                    val reflected = (direction - normal * (2f * direction.dot(normal))).normalized()
+                    railBounces++
+                    if (railBounces >= MAX_RAIL_BOUNCES || reflected.length() < 1e-5f) {
+                        status = TargetPathStatus.MAX_BOUNCES_REACHED
+                        finished = true
+                    } else {
+                        status = TargetPathStatus.BLOCKED_BY_RAIL
+                        direction = reflected
+                        position += direction * EPSILON
+                        distanceRemaining = (distanceRemaining - EPSILON).coerceAtLeast(0f)
+                    }
+                }
+                EventType.BALL -> {
+                    val obstacle = event.ball
+                    val normal = if (obstacle != null) (obstacle.position - position).normalized() else Vec2(0f, 0f)
+                    val tangential = direction - normal * direction.dot(normal)
+                    if (tangential.length() < 1e-3f) {
+                        status = TargetPathStatus.BLOCKED_BY_BALL
+                        finished = true
+                    } else {
+                        status = TargetPathStatus.BLOCKED_BY_BALL
+                        direction = tangential.normalized()
+                        position += direction * EPSILON
+                        distanceRemaining = (distanceRemaining - EPSILON).coerceAtLeast(0f)
+                    }
                 }
             }
         }
 
-        if (hitTargetBall == null || ghostCenter == null) {
-            val rawCueEnd = cueBall.position + (aimDir * maxEnergyDistance)
-            val clippedCue = clipLineToBounds(cueBall.position, rawCueEnd, tableBounds)
-            return ShotPredictionResult(
-                cueLine = clippedCue,
-                ghostBallCenter = null,
-                targetBallNumber = null,
-                targetLine = null
-            )
+        if (!finished && distanceRemaining <= EPSILON) status = TargetPathStatus.PATH_LIMIT_REACHED
+        if (targetSegments.isEmpty()) {
+            targetSegments += LineSegment(target.position, position)
         }
-
-        if (maxEnergyDistance <= closestHitDist) {
-            val shortCueEnd = cueBall.position + (aimDir * maxEnergyDistance)
-            val clippedShortCue = clipLineToBounds(cueBall.position, shortCueEnd, tableBounds)
-            return ShotPredictionResult(
-                cueLine = clippedShortCue,
-                ghostBallCenter = null,
-                targetBallNumber = null,
-                targetLine = null
-            )
-        }
-
-        val clippedCueLine = clipLineToBounds(cueBall.position, ghostCenter, tableBounds)
-        // Arah pantulan awal: dari ghost ke tengah target.
-        var impactNormal = (hitTargetBall.position - ghostCenter).normalized()
-        // Pastiin ghost nempel pas di pinggir bola: jarak ghost-target harus 2*radius.
-        // Kalo gara-gara error sudut ghost-nya melayang / ketancep, dikoreksi ke sini.
-        val correctedGhost = hitTargetBall.position - (impactNormal * collisionRadius)
-        ghostCenter = correctedGhost
-        // Hitung ulang arah pantulan dari ghost yang udah dikoreksi (sama, tapi aman).
-        impactNormal = (hitTargetBall.position - ghostCenter).normalized()
-
-        val cutEfficiency = max(0.15f, aimDir.dot(impactNormal))
-        val remainingDistance = (maxEnergyDistance - closestHitDist) * cutEfficiency
-
-        // Garis target SELALU lurus sesuai arah tumbukan asli (tidak dibengkokkan ke pocket).
-        // Panjangnya berhenti di pocket hanya kalau jalur aslinya memang masuk pocket.
-        val targetDist = resolveTargetDistance(
-            targetPos = hitTargetBall.position,
-            targetDir = impactNormal,
-            pockets = pockets,
-            maxAllowedDist = remainingDistance,
-            ballRadius = ballRadius
-        )
-
-        val rawTargetEnd = hitTargetBall.position + (impactNormal * targetDist)
-        val clippedTargetLine = clipLineToBounds(hitTargetBall.position, rawTargetEnd, tableBounds)
-
         return ShotPredictionResult(
-            cueLine = clippedCueLine,
-            ghostBallCenter = if (isPointInsideBounds(ghostCenter, tableBounds)) ghostCenter else null,
-            targetBallNumber = hitTargetBall.number,
-            targetLine = clippedTargetLine
+            cueLine = cueLine,
+            ghostBallCenter = if (isPointInsideBounds(correctedGhost, tableBounds)) correctedGhost else null,
+            targetBallNumber = target.number,
+            targetLine = targetSegments,
+            targetPathStatus = status,
+            targetEndpoint = position
         )
     }
 
-    /**
-     * Panjang garis target. Arah TIDAK diubah (selalu arah tumbukan asli).
-     * Kalau jalur lurus bola lewat dalam POCKET_TOLERANCE_RADII * radius dari tengah sebuah pocket,
-     * garis berhenti di pocket itu (pocket terdekat di sepanjang jalur). Kalau tidak ada, garis
-     * terus lurus sepanjang sisa power (nanti di-clip ke batas meja) sehingga meleset kelihatan jelas.
-     */
-    private fun resolveTargetDistance(
-        targetPos: Vec2,
-        targetDir: Vec2,
+    private fun findNearestEvent(
+        origin: Vec2,
+        direction: Vec2,
+        balls: List<BallState>,
+        movingBallNumber: Int,
         pockets: List<Vec2>,
-        maxAllowedDist: Float,
-        ballRadius: Float
-    ): Float {
-        val tolerance = POCKET_TOLERANCE_RADII * ballRadius
+        bounds: TableBounds,
+        radius: Float
+    ): Event? {
+        var nearest: Event? = null
+        fun consider(candidate: Event?) {
+            if (candidate != null && candidate.distance > EPSILON &&
+                (nearest == null || candidate.distance < nearest!!.distance)) nearest = candidate
+        }
 
-        var bestProj = Float.MAX_VALUE
-        var found = false
-
+        // Pocket capture: bola masuk capture radius sebelum menyentuh rail.
+        val pocketTolerance = POCKET_TOLERANCE_RADII * radius
         for (pocket in pockets) {
-            val toPocket = pocket - targetPos
-            if (toPocket.length() < 1e-5f) continue
-
-            // proj = jarak sepanjang jalur sampai titik terdekat ke tengah pocket (harus di depan bola).
-            val proj = toPocket.dot(targetDir)
-            if (proj <= 0f) continue
-
-            // perp = jarak tegak lurus tengah pocket ke jalur lurus bola.
-            val perp = abs(targetDir.x * toPocket.y - targetDir.y * toPocket.x)
-            if (perp > tolerance) continue
-
-            if (proj < bestProj) {
-                bestProj = proj
-                found = true
+            val toPocket = pocket - origin
+            val projection = toPocket.dot(direction)
+            if (projection <= 0f) continue
+            val perpendicular = abs(direction.x * toPocket.y - direction.y * toPocket.x)
+            if (perpendicular > pocketTolerance) continue
+            val entryOffset = sqrt(max(0f, pocketTolerance * pocketTolerance - perpendicular * perpendicular))
+            val entryDistance = projection - entryOffset
+            if (entryDistance > EPSILON) {
+                // Simpan pusat pocket sebagai endpoint, tetapi jarak event adalah saat masuk capture area.
+                consider(Event(entryDistance, EventType.POCKET, pocket))
             }
         }
 
-        if (found) {
-            // Kalo power kurang buat sampe pocket, jangan dipaksa sampe pocket, berhenti sesuai power.
-            // Toleransi 1.25x biar yang powernya udah hampir cukup tetep nyampe ke lubang.
-            val reach = maxAllowedDist * 1.25f
-            if (bestProj <= reach + ballRadius) {
-                return minOf(bestProj, reach)
-            }
+        // Rail berada pada batas pusat bola (bounds inset radius). Pocket event di atas
+        // akan menang lebih dulu pada bukaan pocket yang valid.
+        val minX = bounds.left + radius
+        val maxX = bounds.right - radius
+        val minY = bounds.top + radius
+        val maxY = bounds.bottom - radius
+        if (direction.x < -1e-6f) {
+            val t = (minX - origin.x) / direction.x
+            if (t > EPSILON) consider(Event(t, EventType.RAIL, origin + direction * t, Vec2(1f, 0f)))
+        } else if (direction.x > 1e-6f) {
+            val t = (maxX - origin.x) / direction.x
+            if (t > EPSILON) consider(Event(t, EventType.RAIL, origin + direction * t, Vec2(-1f, 0f)))
         }
-        // Tidak masuk pocket: garis jalan lurus sesuai fisika, berhenti sesuai power.
-        return maxAllowedDist
+        if (direction.y < -1e-6f) {
+            val t = (minY - origin.y) / direction.y
+            if (t > EPSILON) consider(Event(t, EventType.RAIL, origin + direction * t, Vec2(0f, 1f)))
+        } else if (direction.y > 1e-6f) {
+            val t = (maxY - origin.y) / direction.y
+            if (t > EPSILON) consider(Event(t, EventType.RAIL, origin + direction * t, Vec2(0f, -1f)))
+        }
+
+        // Tumbukan bola: ray-circle dengan radius gabungan 2R.
+        val combinedRadius = radius * 2f
+        for (ball in balls) {
+            if (ball.isPocketed || ball.number == 0 || ball.number == movingBallNumber) continue
+            val toBall = ball.position - origin
+            val projection = toBall.dot(direction)
+            if (projection <= 0f) continue
+            val perpendicularSq = max(0f, toBall.dot(toBall) - projection * projection)
+            val radiusSq = combinedRadius * combinedRadius
+            if (perpendicularSq >= radiusSq) continue
+            val distance = projection - sqrt(max(0f, radiusSq - perpendicularSq))
+            if (distance <= EPSILON) continue
+            val contact = origin + direction * distance
+            consider(Event(distance, EventType.BALL, contact, ball = ball))
+        }
+        return nearest
     }
 
-    private fun isPointInsideBounds(p: Vec2, b: TableBounds): Boolean {
-        return p.x in b.left..b.right && p.y in b.top..b.bottom
+    private fun addSegment(segments: MutableList<LineSegment>, start: Vec2, end: Vec2) {
+        if ((end - start).length() > 0.1f) segments += LineSegment(start, end)
     }
+
+    private fun isPointInsideBounds(point: Vec2, bounds: TableBounds): Boolean =
+        point.x in bounds.left..bounds.right && point.y in bounds.top..bounds.bottom
 
     fun clipLineToBounds(p0: Vec2, p1: Vec2, bounds: TableBounds): LineSegment? {
         val dx = p1.x - p0.x
         val dy = p1.y - p0.y
-
-        var t0 = 0.0f
-        var t1 = 1.0f
-
+        var t0 = 0f
+        var t1 = 1f
         val p = floatArrayOf(-dx, dx, -dy, dy)
-        val q = floatArrayOf(
-            p0.x - bounds.left,
-            bounds.right - p0.x,
-            p0.y - bounds.top,
-            bounds.bottom - p0.y
-        )
-
+        val q = floatArrayOf(p0.x - bounds.left, bounds.right - p0.x, p0.y - bounds.top, bounds.bottom - p0.y)
         for (i in 0..3) {
             if (p[i] == 0f) {
                 if (q[i] < 0f) return null
@@ -264,11 +287,10 @@ object ShotGeometry {
                 }
             }
         }
-
         if (t0 > t1) return null
-
-        val clippedStart = Vec2(p0.x + t0 * dx, p0.y + t0 * dy)
-        val clippedEnd = Vec2(p0.x + t1 * dx, p0.y + t1 * dy)
-        return LineSegment(clippedStart, clippedEnd)
+        return LineSegment(
+            Vec2(p0.x + t0 * dx, p0.y + t0 * dy),
+            Vec2(p0.x + t1 * dx, p0.y + t1 * dy)
+        )
     }
 }
