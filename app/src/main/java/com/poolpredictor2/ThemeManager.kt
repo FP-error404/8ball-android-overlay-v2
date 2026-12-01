@@ -65,29 +65,14 @@ class ThemeManager(private val context: Context) {
         }
     }
 
-    fun switchTheme(themeKey: String? = null): OverlayTheme {
+    fun switchTheme(themeKey: String): Boolean {
         return try {
             val raw = context.assets.open("themes.json").bufferedReader().use { it.readText() }
             val root = JSONObject(raw)
             val themesObj = root.optJSONObject("themes")
-            val targetKey = if (!themeKey.isNullOrBlank() && themesObj?.has(themeKey) == true) {
-                themeKey
-            } else {
-                val keys = mutableListOf<String>()
-                if (themesObj != null) {
-                    val it = themesObj.keys()
-                    while (it.hasNext()) keys.add(it.next())
-                }
-                if (keys.size > 1) {
-                    val idx = keys.indexOf(currentKey)
-                    keys[(idx + 1) % keys.size]
-                } else {
-                    "blood_moon"
-                }
-            }
-            val obj = themesObj?.optJSONObject(targetKey) ?: themesObj?.optJSONObject("blood_moon")
-            val resolved = if (obj != null) {
-                OverlayTheme(
+            val obj = themesObj?.optJSONObject(themeKey)
+            if (obj != null) {
+                val resolved = OverlayTheme(
                     name = obj.optString("name", "Blood Moon"),
                     background = parseColorOr(obj, "background", "#0A0000"),
                     panel = parseColorOr(obj, "panel", "#160406"),
@@ -99,24 +84,29 @@ class ThemeManager(private val context: Context) {
                     textSecondary = parseColorOr(obj, "text_secondary", "#B3999E"),
                     textDisabled = parseColorOr(obj, "text_disabled", "#6E585D")
                 )
+                currentKey = themeKey
+                currentTheme = resolved
+                try {
+                    context.getSharedPreferences("poolpredictor_theme", Context.MODE_PRIVATE)
+                        .edit().putString("active_theme", themeKey).apply()
+                } catch (_: Throwable) {}
+                true
             } else {
-                defaultBloodMoon()
+                false
             }
-            currentKey = targetKey
-            currentTheme = resolved
-            try {
-                context.getSharedPreferences("poolpredictor_theme", Context.MODE_PRIVATE)
-                    .edit().putString("active_theme", targetKey).apply()
-            } catch (_: Throwable) {}
-            resolved
         } catch (_: Throwable) {
-            currentTheme
+            false
         }
     }
 
-    fun switchTheme(theme: OverlayTheme): OverlayTheme {
+    fun switchTheme(theme: OverlayTheme): Boolean {
         currentTheme = theme
-        return currentTheme
+        return true
+    }
+
+    fun switchTheme(): Boolean {
+        val next = if (currentKey == "blood_moon") "obsidian_stealth" else "blood_moon"
+        return switchTheme(next)
     }
 
     fun getCurrentKey(): String = currentKey
