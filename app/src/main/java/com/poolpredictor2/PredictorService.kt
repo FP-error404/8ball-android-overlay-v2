@@ -53,6 +53,7 @@ import com.poolpredictor2.vision.TargetBallDetector
 import com.poolpredictor2.vision.TargetBallPattern
 import com.poolpredictor2.vision.TargetBallResult
 import com.poolpredictor2.vision.TargetBallTracker
+import com.poolpredictor2.vision.TargetStubDetector
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -168,6 +169,15 @@ class PredictorService : Service() {
     // selisih tegak lurus: tengah bola putih terhadap sumbu stik (garis lewat ujung stik searah sudut bidik)
     @Volatile private var dbgStickOffsetPx = Float.NaN
     private var lastAimLogMs = 0L         // hanya diakses dari thread capture
+
+    // ---- Arah bola target dari garis putih pendek bawaan game (lebih akurat dari hitungan ghost) ----
+    // Diisi di thread capture, dibaca saat menggambar. Koordinat bola NORMALIZED (0..1) terhadap frame.
+    @Volatile private var stubAngleDeg = Float.NaN
+    @Volatile private var stubBallNormX = 0f
+    @Volatile private var stubBallNormY = 0f
+    @Volatile private var stubUpdatedMs = 0L
+    @Volatile private var dbgStubNote = "garis game: belum dicek"
+    private var lastStubLogMs = 0L        // hanya diakses dari thread capture
 
     // ---- Pengunci garis: jangan bergoyang kalau pemain tidak menyentuh apa-apa ----
     private var lastLineMs = 0L                    // kapan sudut terakhir terbaca dari garis putih game
@@ -634,6 +644,11 @@ class PredictorService : Service() {
                                     aimAngleRad = angleRad,
                                     cuePower = OverlaySettings.cuePower
                                 )
+                                updateTargetStub(
+                                    plane.buffer, img.width, img.height,
+                                    plane.rowStride, plane.pixelStride,
+                                    pred, targets, table
+                                )
                                 if (pred.targetBallNumber == null) {
                                     lastGeomNote = "tak kena bola"
                                     logMiss("TARGET_MISS")
@@ -891,6 +906,7 @@ class PredictorService : Service() {
         val bottomLines = ArrayList<String>()
         bottomLines.add("merah=ditolak (alasan di label) abu=dilewati hijau=diterima scan kuning=tracker")
         bottomLines.add(stickCueDiagText())
+        bottomLines.add(dbgStubNote)
         if (scanNote != null) bottomLines.add(scanNote)
         if (scan != null) {
             val rejPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1052,6 +1068,77 @@ class PredictorService : Service() {
                     (if (mismatch) " | mismatch stik vs cue ball (selisih ${"%.1f".format(offset)}px > ${STICK_MISMATCH_PX.toInt()}px)" else "")
             )
         }
+    }
+
+    /**
+     * Baca garis putih pendek bawaan game dari bola target yang kena sinar bidik, lalu simpan sudutnya.
+     * Arah perkiraan = arah garis target hasil hitungan ghost (jendela cari +-30 derajat).
+     * Tidak yakin / tidak terbaca -> hasil lama dipertahankan sebentar (STUB_MAX_AGE_MS), lalu kembali
+     * ke hitungan ghost. Tidak mengubah apa pun selain menyimpan sudut.
+     */
+    private fun updateTargetStub(
+        buf: ByteBuffer,
+        w: Int,
+        h: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        pred: ShotGeometry.ShotPredictionResult,
+        targets: TargetBallResult,
+        table: TableRegion
+    ) {
+        val num = pred.targetBallNumber
+        val seg = pred.targetLine.firstOrNull()
+        val ball = if (num != null) targets.balls.firstOrNull { it.number == num } else null
+        if (num == null || seg == null || ball == null) {
+            stubAngleDeg = Float.NaN
+            dbgStubNote = "garis game: tak ada bola target"
+            return
+        }
+        val computedDeg = Math.toDegrees(
+            kotlin.math.atan2(
+                (seg.end.y - seg.start.y).toDouble(),
+                (seg.end.x - seg.start.x).toDouble()
+            )
+        ).toFloat()
+        val ballR = TargetBallDetector.BALL_TABLE_FRACTION * (table.right - table.left) * w
+        val stub = TargetStubDetector.detect(
+            buf, w, h, rowStride, pixelStride,
+            ball.position.x * w, ball.position.y * h, ballR, computedDeg
+        )
+        val now = SystemClock.uptimeMillis()
+        if (stub != null) {
+            stubAngleDeg = stub.angleDeg
+            stubBallNormX = ball.position.x
+            stubBallNormY = ball.position.y
+            stubUpdatedMs = now
+            var diff = stub.angleDeg - computedDeg
+            while (diff > 180f) diff -= 360f
+            while (diff < -180f) diff += 360f
+            dbgStubNote = "garis game: ${"%.1f".format(stub.angleDeg)} derajat dipakai " +
+                "(hitungan ${"%.1f".format(computedDeg)}, selisih ${"%.1f".format(diff)}) " +
+                "panjang=${"%.0f".format(stub.lengthPx)}px rms=${"%.2f".format(stub.rmsPx)}"
+            if (now - lastStubLogMs >= 1000L) {
+                lastStubLogMs = now
+                Log.d(AIM_LOG_TAG, dbgStubNote)
+            }
+        } else {
+            val fresh = now - stubUpdatedMs <= STUB_MAX_AGE_MS && stubAngleDeg.isFinite()
+            if (!fresh) stubAngleDeg = Float.NaN
+            dbgStubNote = if (fresh) {
+                "garis game: tak terbaca frame ini, pakai hasil terakhir (${"%.1f".format(stubAngleDeg)})"
+            } else {
+                "garis game: tak terbaca, pakai hitungan ghost (${"%.1f".format(computedDeg)})"
+            }
+        }
+    }
+
+    /** Vektor arah dari garis putih game untuk gambar; null kalau hasilnya tidak ada / sudah basi. */
+    private fun stubDirForDraw(): ShotGeometry.Vec2? {
+        val deg = stubAngleDeg
+        if (!deg.isFinite()) return null
+        if (SystemClock.uptimeMillis() - stubUpdatedMs > STUB_MAX_AGE_MS) return null
+        val rad = Math.toRadians(deg.toDouble())
+        return ShotGeometry.Vec2(cos(rad).toFloat(), sin(rad).toFloat())
     }
 
     /** Teks diagnostik stik vs bola putih + voteMin yang dipakai, untuk baris bawah frame debug. */
@@ -1522,7 +1609,12 @@ class PredictorService : Service() {
                 tableBounds = tableBounds,
                 ballRadius = ballRadius,
                 aimAngleRad = angleRad,
-                cuePower = currentPower
+                cuePower = currentPower,
+                targetDirOverride = stubDirForDraw(),
+                targetDirOverrideAt = ShotGeometry.Vec2(
+                    stubBallNormX * rw - locOnScreen[0],
+                    stubBallNormY * rh - locOnScreen[1]
+                )
             )
 
             // Pastikan kalau power kecil (maxEnergyDistance <= closestHitDist), tetap tampil garis pendek
@@ -1669,6 +1761,7 @@ class PredictorService : Service() {
     companion object {
         private const val COORD_LOG_TAG = "PP2_COORD"
         private const val TARGET_DETECT_INTERVAL_MS = 120L
+        private const val STUB_MAX_AGE_MS = 300L    // hasil garis putih game dianggap basi setelah ini
         private const val AIM_LOG_TAG = "PP2_AIM"
         private const val STICK_MISMATCH_PX = 10f   // selisih sumbu stik vs tengah bola putih yang dianggap mismatch
 
