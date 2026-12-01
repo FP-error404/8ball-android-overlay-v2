@@ -11,6 +11,17 @@ import kotlin.math.sqrt
 /** Geometri dua garis prediksi. Garis target dapat terdiri dari beberapa segmen kontinu. */
 object ShotGeometry {
     private const val POCKET_TOLERANCE_RADII = 1.2f
+
+    /**
+     * Radius AREA POKET (kali radius bola) untuk menentukan kapan bola dianggap sudah masuk. Lubang
+     * poket terukur sekitar 24 px (2,2R). Pusat bola di bantalan hanya bisa sampai batas inset (R dari
+     * tepi), jadi di pojok jarak itu ke pusat poket 1,41R (sekitar 15,6 px): lingkaran 1,2R (13 px) TIDAK
+     * PERNAH tersentuh dan bantalan selalu menang, sehingga garis ke pojok memantul keluar lagi.
+     * Maka saat menyapu jalur, bola dianggap masuk begitu pusatnya menyentuh area ini.
+     * Syarat "jalur lewat dalam 1,2R dari tengah poket" tetap berlaku, jadi garis yang meleset
+     * tetap kelihatan meleset dan memantul di bantalan.
+     */
+    private const val POCKET_AREA_RADII = 2.2f
     private const val MAX_RAIL_BOUNCES = 5
     private const val EPSILON = 0.05f
     private const val MIN_OVERRIDE_COS = 0.819f   // cos(35 derajat)
@@ -237,24 +248,26 @@ object ShotGeometry {
                 (nearest == null || candidate.distance < nearest!!.distance)) nearest = candidate
         }
 
-        // Pocket capture: bola masuk capture radius sebelum menyentuh rail.
+        // Pocket capture: disapu sepanjang jalur. Jalur harus lewat dalam toleransi (1,2R) dari tengah
+        // poket; bola dianggap masuk begitu pusatnya menyentuh AREA POKET (2,2R), yang selalu tercapai
+        // sebelum bantalan (inset) untuk jalur yang memang menuju poket. Setelah masuk, jalur berhenti.
         val pocketTolerance = POCKET_TOLERANCE_RADII * radius
+        val pocketArea = POCKET_AREA_RADII * radius
         for (pocket in pockets) {
             val toPocket = pocket - origin
             val projection = toPocket.dot(direction)
             if (projection <= 0f) continue
             val perpendicular = abs(direction.x * toPocket.y - direction.y * toPocket.x)
             if (perpendicular > pocketTolerance) continue
-            val entryOffset = sqrt(max(0f, pocketTolerance * pocketTolerance - perpendicular * perpendicular))
-            val entryDistance = projection - entryOffset
-            if (entryDistance > EPSILON) {
-                // Simpan pusat pocket sebagai endpoint, tetapi jarak event adalah saat masuk capture area.
-                consider(Event(entryDistance, EventType.POCKET, pocket))
-            }
+            val entryOffset = sqrt(max(0f, pocketArea * pocketArea - perpendicular * perpendicular))
+            // Kalau bola sudah berada di dalam area poket (entry <= 0), langsung masuk (jarak sangat kecil).
+            val entryDistance = max(projection - entryOffset, EPSILON * 2f)
+            // Simpan pusat pocket sebagai endpoint, tetapi jarak event adalah saat masuk area poket.
+            consider(Event(entryDistance, EventType.POCKET, pocket))
         }
 
-        // Rail berada pada batas pusat bola (bounds inset radius). Pocket event di atas
-        // akan menang lebih dulu pada bukaan pocket yang valid.
+        // Rail berada pada batas pusat bola (bounds inset radius). Pocket event di atas menang lebih dulu
+        // kalau jalur menyentuh area poket sebelum sampai ke bantalan.
         val minX = bounds.left + radius
         val maxX = bounds.right - radius
         val minY = bounds.top + radius
