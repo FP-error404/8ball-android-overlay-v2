@@ -6,10 +6,13 @@ import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
@@ -85,15 +88,18 @@ class OverlayMenu(
     private var statusLine1: TextView? = null
     private var statusLine2: TextView? = null
     private var statusLine3: TextView? = null
-    private var tableStatusSpanText: String = "mencari..."
     private var tableFound: Boolean = false
     private var tableBlinkAnimator: ValueAnimator? = null
     private val lockedBadges = mutableListOf<LockedBloodBadge>()
 
-    private val bloodBright = Color.parseColor("#FF1E2D")
-    private val bloodDarkBg = Color.parseColor("#0A0000")
+    // Palet Blood Moon Horror (merah darah tua + bara crimson)
+    private val abyssBlack = Color.parseColor("#060000")
+    private val driedBlood = Color.parseColor("#3B0006")
+    private val deepBlood = Color.parseColor("#7A000C")
+    private val freshBlood = Color.parseColor("#C80815")
+    private val bloodEmber = Color.parseColor("#FF2A2A")
     private val disabledColor get() = theme.textDisabled
-    private val offTrack get() = Color.parseColor("#090203")
+    private val offTrack = Color.parseColor("#0A0102")
     private val okGreen get() = theme.success
     private val warnYellow get() = theme.warning
 
@@ -140,7 +146,6 @@ class OverlayMenu(
     private fun applyStatus() {
         val s = lastStatus ?: return
         tableFound = s.tableOk
-        tableStatusSpanText = s.tableText
 
         if (debugExpanded) {
             statusLine1?.text = "FPS: ${s.fpsText}   |   Meja: ${s.tableText}"
@@ -158,11 +163,11 @@ class OverlayMenu(
             statusLine1?.alpha = 1f
             statusLine1?.setTextColor(okGreen)
         } else {
-            statusLine1?.setTextColor(bloodBright)
+            statusLine1?.setTextColor(bloodEmber)
         }
 
         val dotColor = when {
-            !s.tableOk -> bloodBright
+            !s.tableOk -> freshBlood
             !s.cueOk -> warnYellow
             else -> okGreen
         }
@@ -179,16 +184,16 @@ class OverlayMenu(
     private fun startAnimations() {
         if (tableBlinkAnimator == null) {
             tableBlinkAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 900L
+                duration = 950L
                 repeatCount = ValueAnimator.INFINITE
                 repeatMode = ValueAnimator.RESTART
                 interpolator = LinearInterpolator()
                 addUpdateListener { anim ->
                     val phase = anim.animatedValue as Float
                     if (!tableFound) {
-                        val pulse = 0.35f + 0.65f * ((sin(phase * Math.PI * 2.0) + 1.0) * 0.5).toFloat()
+                        val pulse = 0.30f + 0.70f * ((sin(phase * Math.PI * 2.0) + 1.0) * 0.5).toFloat()
                         statusLine1?.alpha = pulse
-                        statusLine1?.setTextColor(bloodBright)
+                        statusLine1?.setTextColor(bloodEmber)
                     } else {
                         statusLine1?.alpha = 1f
                         statusLine1?.setTextColor(okGreen)
@@ -248,8 +253,8 @@ class OverlayMenu(
         val bubble = FrameLayout(context).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(bloodDarkBg)
-                setStroke(dp(2f), bloodBright)
+                setColor(abyssBlack)
+                setStroke(dp(2f), freshBlood)
             }
         }
         val logo = logoView(paddingDp = 5f)
@@ -258,8 +263,8 @@ class OverlayMenu(
         val dot = View(context)
         val dotDrawable = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(bloodBright)
-            setStroke(dp(1.5f), bloodDarkBg)
+            setColor(freshBlood)
+            setStroke(dp(1.5f), abyssBlack)
         }
         dot.background = dotDrawable
         statusDot = dotDrawable
@@ -272,7 +277,7 @@ class OverlayMenu(
             setTextColor(theme.textPrimary)
             textSize = 10f * scale
             setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
-            background = rounded(Color.argb(215, 10, 0, 0), 8f, theme.accent, 1f)
+            background = rounded(Color.argb(225, 12, 1, 3), 8f, deepBlood, 1f)
             text = "—"
         }
         miniText = mini
@@ -290,42 +295,66 @@ class OverlayMenu(
     }
 
     private fun buildMenu(): View {
-        val menu = LinearLayout(context).apply {
+        val menu = HorrorPanelLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             val bg = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(blend(bloodDarkBg, bloodBright, 0.14f), bloodDarkBg)
+                intArrayOf(Color.parseColor("#180104"), abyssBlack, Color.parseColor("#100002"))
             )
             bg.cornerRadius = dp(14f).toFloat()
-            bg.setStroke(dp(1.5f), bloodBright)
+            bg.setStroke(dp(1.8f), freshBlood)
             background = bg
-            val edge = dp(1.5f)
+            val edge = dp(1.8f)
             setPadding(edge, edge, edge, edge)
         }
 
         val minBtn = circleButton("—", sizeDp = 28f, textSp = 12f) { collapse() }
-        val closeBtn = circleButton("✕", sizeDp = 34f, textSp = 15f) { onClose() }
+        val closeBtn = circleButton("✕", sizeDp = 35f, textSp = 15.5f) { onClose() }
 
         val bannerDrawable = loadDrawable("banner_fp.png")
         val headerView: View
         if (bannerDrawable != null) {
-            val frame = FrameLayout(context)
+            val frame = FrameLayout(context).apply {
+                setBackgroundColor(abyssBlack)
+            }
+            val iw = bannerDrawable.intrinsicWidth
+            val ih = bannerDrawable.intrinsicHeight
+            val bannerHeight = if (iw > 0 && ih > 0) {
+                val ratio = ih.toFloat() / iw.toFloat()
+                (dp(330f) * ratio).toInt().coerceIn(dp(92f), dp(145f))
+            } else {
+                dp(106f)
+            }
             val banner = ImageView(context).apply {
                 setImageDrawable(bannerDrawable)
-                scaleType = ImageView.ScaleType.CENTER_CROP
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                adjustViewBounds = true
                 clipToOutline = true
                 outlineProvider = topRoundedOutline(dp(12.5f).toFloat())
             }
             frame.addView(
                 banner,
-                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(90f))
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, bannerHeight)
             )
+
+            // Vignette darah halus di tepi bawah banner supaya nyatu mulus sama panel gelap
+            val vignette = View(context).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(Color.TRANSPARENT, Color.argb(120, 10, 0, 2), abyssBlack)
+                )
+            }
+            frame.addView(
+                vignette,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(24f), Gravity.BOTTOM)
+            )
+
             val buttons = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
             buttons.addView(minBtn, LinearLayout.LayoutParams(dp(28f), dp(28f)))
-            val clp = LinearLayout.LayoutParams(dp(34f), dp(34f))
+            val clp = LinearLayout.LayoutParams(dp(35f), dp(35f))
             clp.leftMargin = dp(6f)
             buttons.addView(closeBtn, clp)
             val blp = FrameLayout.LayoutParams(
@@ -349,7 +378,7 @@ class OverlayMenu(
             tlp.leftMargin = dp(8f)
             header.addView(captionText(centered = false), tlp)
             header.addView(minBtn, LinearLayout.LayoutParams(dp(28f), dp(28f)))
-            val clp = LinearLayout.LayoutParams(dp(34f), dp(34f))
+            val clp = LinearLayout.LayoutParams(dp(35f), dp(35f))
             clp.leftMargin = dp(6f)
             header.addView(closeBtn, clp)
             attachDragOnly(header)
@@ -416,7 +445,7 @@ class OverlayMenu(
         val tabsLp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
-        tabsLp.topMargin = dp(8f)
+        tabsLp.topMargin = dp(6f)
         body.addView(tabs, tabsLp)
 
         val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -426,14 +455,14 @@ class OverlayMenu(
             addView(list)
         }
         val (_, screenH) = screenSize()
-        val contentH = max(dp(90f), min(dp(205f), screenH - dp(245f)))
+        val contentH = max(dp(90f), min(dp(195f), screenH - dp(265f)))
         val slp = LinearLayout.LayoutParams(dp(330f), contentH)
         slp.topMargin = dp(6f)
         body.addView(scroll, slp)
 
         val statusBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(Color.argb(215, 10, 0, 0), 8f, theme.accent, 1f)
+            background = rounded(Color.parseColor("#0D0002"), 8f, deepBlood, 1.2f)
             setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
             setOnClickListener {
                 debugExpanded = !debugExpanded
@@ -495,28 +524,20 @@ class OverlayMenu(
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = if (centered) Gravity.CENTER_HORIZONTAL else Gravity.START
-            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            setPadding(dp(8f), dp(2f), dp(8f), dp(4f))
             setLayerType(View.LAYER_TYPE_SOFTWARE, null)
         }
 
-        val handleView = TextView(context).apply {
-            text = "FP-error404"
-            setTextColor(bloodBright)
-            textSize = 13f * scale
-            setTypeface(typeface, Typeface.BOLD)
-            setShadowLayer(dp(8f).toFloat(), 0f, 0f, bloodBright)
-            if (centered) gravity = Gravity.CENTER
-        }
-
         val editionView = TextView(context).apply {
-            text = "FP-error404 - BLOOD MOON EDITION"
-            setTextColor(Color.parseColor("#FF5263"))
-            textSize = 10f * scale
+            text = "FP-error404 • BLOOD MOON EDITION"
+            setTextColor(bloodEmber)
+            textSize = 10.5f * scale
+            letterSpacing = 0.06f
             setTypeface(typeface, Typeface.BOLD)
+            setShadowLayer(dp(7f).toFloat(), 0f, 0f, freshBlood)
             if (centered) gravity = Gravity.CENTER
         }
 
-        col.addView(handleView)
         col.addView(editionView)
         return col
     }
@@ -535,13 +556,13 @@ class OverlayMenu(
         TextView(context).apply {
             text = label
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor("#FFE8EA"))
             textSize = textSp * scale
             setTypeface(typeface, Typeface.BOLD)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(blend(bloodDarkBg, bloodBright, 0.22f))
-                setStroke(dp(1.5f), bloodBright)
+                setColor(Color.parseColor("#1F0105"))
+                setStroke(dp(1.6f), freshBlood)
             }
             minimumWidth = dp(sizeDp)
             minimumHeight = dp(sizeDp)
@@ -552,14 +573,20 @@ class OverlayMenu(
         tabViews.forEachIndexed { i, tab ->
             val active = (i == currentTab)
             if (active) {
-                tab.background = rounded(bloodBright, 16f)
+                tab.background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(freshBlood, deepBlood)
+                ).apply {
+                    cornerRadius = dp(16f).toFloat()
+                    setStroke(dp(1f), bloodEmber)
+                }
             } else {
-                tab.background = rounded(blend(bloodDarkBg, bloodBright, 0.08f), 16f)
+                tab.background = rounded(Color.parseColor("#140103"), 16f, driedBlood, 1f)
             }
             for (c in 0 until tab.childCount) {
                 val child = tab.getChildAt(c)
                 if (child is TextView) {
-                    child.setTextColor(if (active) Color.WHITE else theme.textSecondary)
+                    child.setTextColor(if (active) Color.parseColor("#FFF0F2") else theme.textSecondary)
                 } else if (child is TabIconView) {
                     child.setActive(active)
                 }
@@ -640,7 +667,7 @@ class OverlayMenu(
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
-        background = rounded(blend(bloodDarkBg, bloodBright, 0.06f), 8f)
+        background = rounded(Color.parseColor("#130103"), 8f, Color.parseColor("#2E0006"), 1f)
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).also { it.bottomMargin = dp(4f) }
@@ -650,12 +677,13 @@ class OverlayMenu(
         val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         col.addView(TextView(context).apply {
             text = title
-            setTextColor(if (locked) disabledColor else theme.textPrimary)
+            setTextColor(if (locked) Color.parseColor("#7D5A60") else theme.textPrimary)
             textSize = 12f * scale
+            if (!locked) setTypeface(typeface, Typeface.BOLD)
         })
         col.addView(TextView(context).apply {
             text = subtitle
-            setTextColor(if (locked) disabledColor else theme.textSecondary)
+            setTextColor(if (locked) Color.parseColor("#54383D") else theme.textSecondary)
             textSize = 9f * scale
         })
         return col
@@ -671,7 +699,7 @@ class OverlayMenu(
         row.addView(titleBlock(title, subtitle, false),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val sw = SwitchView(context, checked, onChange)
-        val slp = LinearLayout.LayoutParams(dp(46f), dp(26f))
+        val slp = LinearLayout.LayoutParams(dp(48f), dp(26f))
         slp.leftMargin = dp(8f)
         row.addView(sw, slp)
         return row
@@ -683,12 +711,12 @@ class OverlayMenu(
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(TextView(context).apply {
             text = label
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor("#FFE8EA"))
             textSize = 10f * scale
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
-            background = rounded(blend(bloodDarkBg, bloodBright, 0.55f), 8f, bloodBright, 1f)
+            background = rounded(deepBlood, 8f, freshBlood, 1f)
             setOnClickListener { onClick() }
         })
         return row
@@ -700,7 +728,7 @@ class OverlayMenu(
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val badge = LockedBloodBadge(context)
         lockedBadges.add(badge)
-        row.addView(badge, LinearLayout.LayoutParams(dp(64f), dp(24f)))
+        row.addView(badge, LinearLayout.LayoutParams(dp(74f), dp(28f)))
         return row
     }
 
@@ -726,7 +754,7 @@ class OverlayMenu(
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val valueText = TextView(context).apply {
             text = format(value)
-            setTextColor(bloodBright)
+            setTextColor(bloodEmber)
             textSize = 12f * scale
             setTypeface(typeface, Typeface.BOLD)
         }
@@ -738,8 +766,8 @@ class OverlayMenu(
         val bar = SeekBar(context).apply {
             this.max = maxV - minV
             progress = (value - minV).coerceIn(0, maxV - minV)
-            progressTintList = ColorStateList.valueOf(bloodBright)
-            thumbTintList = ColorStateList.valueOf(bloodBright)
+            progressTintList = ColorStateList.valueOf(freshBlood)
+            thumbTintList = ColorStateList.valueOf(bloodEmber)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                     val v = progress + minV
@@ -848,6 +876,39 @@ class OverlayMenu(
         }
     }
 
+    /** Panel menu utama dengan efek aura darah di pojok atas & bawah biar lebih horor. */
+    private inner class HorrorPanelLayout(ctx: Context) : LinearLayout(ctx) {
+        private val splatterPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        init {
+            setWillNotDraw(false)
+        }
+
+        override fun dispatchDraw(canvas: Canvas) {
+            super.dispatchDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+
+            // Aura merah darah tipis di sudut kanan atas & kiri bawah
+            splatterPaint.shader = RadialGradient(
+                w * 0.92f, h * 0.08f, w * 0.45f,
+                intArrayOf(Color.argb(45, 200, 8, 21), Color.TRANSPARENT),
+                null,
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(0f, 0f, w, h, splatterPaint)
+
+            splatterPaint.shader = RadialGradient(
+                w * 0.08f, h * 0.94f, w * 0.42f,
+                intArrayOf(Color.argb(40, 150, 0, 12), Color.TRANSPARENT),
+                null,
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(0f, 0f, w, h, splatterPaint)
+        }
+    }
+
     private inner class SwitchView(
         ctx: Context,
         private var checked: Boolean,
@@ -870,22 +931,28 @@ class OverlayMenu(
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            setMeasuredDimension(dp(46f), dp(26f))
+            setMeasuredDimension(dp(48f), dp(26f))
         }
 
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
             val h = height.toFloat()
             if (checked) {
-                trackPaint.color = bloodBright
-                trackPaint.setShadowLayer(dp(6f).toFloat(), 0f, 0f, bloodBright)
-                borderPaint.color = Color.parseColor("#FF7A85")
-                knobPaint.color = Color.WHITE
+                trackPaint.shader = LinearGradient(
+                    0f, 0f, w, h,
+                    intArrayOf(deepBlood, freshBlood),
+                    null,
+                    Shader.TileMode.CLAMP
+                )
+                trackPaint.setShadowLayer(dp(7f).toFloat(), 0f, 0f, freshBlood)
+                borderPaint.color = bloodEmber
+                knobPaint.color = Color.parseColor("#FFF0F2")
             } else {
+                trackPaint.shader = null
                 trackPaint.clearShadowLayer()
                 trackPaint.color = offTrack
-                borderPaint.color = theme.border
-                knobPaint.color = Color.parseColor("#7A686D")
+                borderPaint.color = driedBlood
+                knobPaint.color = Color.parseColor("#6E5056")
             }
             canvas.drawRoundRect(1f, 1f, w - 1f, h - 1f, h / 2f, h / 2f, trackPaint)
             canvas.drawRoundRect(1f, 1f, w - 1f, h - 1f, h / 2f, h / 2f, borderPaint)
@@ -919,7 +986,7 @@ class OverlayMenu(
             val cx = width / 2f
             val cy = height / 2f
             val r = s * 0.42f
-            paint.color = if (active) Color.WHITE else theme.textSecondary
+            paint.color = if (active) Color.parseColor("#FFF0F2") else theme.textSecondary
 
             when (kind) {
                 0 -> {
@@ -956,24 +1023,26 @@ class OverlayMenu(
         }
     }
 
+    /** Badge LOCKED dengan huruf tegas + tetesan darah kental + pulse horor. */
     private inner class LockedBloodBadge(ctx: Context) : View(ctx) {
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = bloodBright
-            textSize = 9.5f * scale
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            color = bloodEmber
+            textSize = 11f * scale
+            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            letterSpacing = 0.08f
             textAlign = Paint.Align.CENTER
         }
         private val dripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = bloodBright
+            color = freshBlood
             style = Paint.Style.FILL
         }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = theme.border
+            color = deepBlood
             style = Paint.Style.STROKE
-            strokeWidth = dp(1f).toFloat()
+            strokeWidth = dp(1.2f).toFloat()
         }
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#180205")
+            color = Color.parseColor("#1A0104")
             style = Paint.Style.FILL
         }
 
@@ -982,19 +1051,19 @@ class OverlayMenu(
 
         init {
             setLayerType(LAYER_TYPE_SOFTWARE, null)
-            textPaint.setShadowLayer(dp(5f).toFloat(), 0f, dp(1f).toFloat(), bloodBright)
+            textPaint.setShadowLayer(dp(6f).toFloat(), 0f, dp(1f).toFloat(), freshBlood)
         }
 
         fun startPulse() {
             if (pulseAnimator != null) return
             pulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 1350L
+                duration = 1200L
                 repeatCount = ValueAnimator.INFINITE
                 repeatMode = ValueAnimator.RESTART
                 interpolator = LinearInterpolator()
                 addUpdateListener { anim ->
                     val t = anim.animatedValue as Float
-                    pulseAlpha = 0.55f + 0.45f * ((sin(t * Math.PI * 2.0) + 1.0) * 0.5).toFloat()
+                    pulseAlpha = 0.45f + 0.55f * ((sin(t * Math.PI * 2.0) + 1.0) * 0.5).toFloat()
                     invalidate()
                 }
                 start()
@@ -1011,11 +1080,11 @@ class OverlayMenu(
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
 
-            val boxBottom = h - dp(4f).toFloat()
+            val boxBottom = h - dp(5f).toFloat()
             canvas.drawRoundRect(0.5f, 0.5f, w - 0.5f, boxBottom, dp(6f).toFloat(), dp(6f).toFloat(), bgPaint)
             canvas.drawRoundRect(0.5f, 0.5f, w - 0.5f, boxBottom, dp(6f).toFloat(), dp(6f).toFloat(), borderPaint)
 
-            val alphaInt = (pulseAlpha * 255f).toInt().coerceIn(80, 255)
+            val alphaInt = (pulseAlpha * 255f).toInt().coerceIn(90, 255)
             textPaint.alpha = alphaInt
             dripPaint.alpha = alphaInt
 
@@ -1023,13 +1092,14 @@ class OverlayMenu(
             val baseY = boxBottom / 2f - (fm.ascent + fm.descent) / 2f
             canvas.drawText("LOCKED", w / 2f, baseY, textPaint)
 
-            val dripXs = floatArrayOf(w * 0.22f, w * 0.52f, w * 0.78f)
-            val dripLens = floatArrayOf(dp(4.5f).toFloat(), dp(6.5f).toFloat(), dp(4f).toFloat())
+            // Tetesan darah kental di bawah badge
+            val dripXs = floatArrayOf(w * 0.20f, w * 0.48f, w * 0.78f)
+            val dripLens = floatArrayOf(dp(5.5f).toFloat(), dp(7.5f).toFloat(), dp(4.5f).toFloat())
             for (i in dripXs.indices) {
                 val dx = dripXs[i]
                 val dLen = dripLens[i] * (0.75f + 0.25f * pulseAlpha)
-                val r = dp(1.4f).toFloat()
-                canvas.drawRect(dx - r * 0.75f, boxBottom - 1f, dx + r * 0.75f, boxBottom + dLen, dripPaint)
+                val r = dp(1.7f).toFloat()
+                canvas.drawRect(dx - r * 0.8f, boxBottom - 1f, dx + r * 0.8f, boxBottom + dLen, dripPaint)
                 canvas.drawCircle(dx, boxBottom + dLen, r, dripPaint)
             }
         }
@@ -1037,7 +1107,7 @@ class OverlayMenu(
 
     private inner class CrownView(ctx: Context) : View(ctx) {
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = bloodBright
+            color = freshBlood
             style = Paint.Style.FILL
         }
         private val path = Path()
@@ -1052,7 +1122,7 @@ class OverlayMenu(
             if (side <= 0f) return
             val ox = paddingLeft + (width - paddingLeft - paddingRight - side) / 2f
             val oy = paddingTop + (height - paddingTop - paddingBottom - side) / 2f
-            fill.setShadowLayer(side * 0.12f, 0f, 0f, bloodBright)
+            fill.setShadowLayer(side * 0.12f, 0f, 0f, freshBlood)
 
             fun px(x: Float) = ox + x / 100f * side
             fun py(y: Float) = oy + y / 100f * side
