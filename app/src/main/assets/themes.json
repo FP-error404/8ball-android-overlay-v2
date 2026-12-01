@@ -3,15 +3,15 @@
   "themes": {
     "blood_moon": {
       "name": "Blood Moon",
-      "background": "#0B080A",
-      "panel": "#171014",
-      "panelSecondary": "#21151A",
-      "accent": "#B00020",
-      "highlight": "#FF1744",
-      "border": "#49101D",
-      "text_primary": "#F5EEF0",
-      "text_secondary": "#A8999E",
-      "text_disabled": "#665A5F"
+      "background": "#0A0000",
+      "panel": "#160406",
+      "panelSecondary": "#22060A",
+      "accent": "#8A0314",
+      "highlight": "#FF1E2D",
+      "border": "#5C0914",
+      "text_primary": "#F7ECEE",
+      "text_secondary": "#B3999E",
+      "text_disabled": "#6E585D"
     },
     "obsidian_stealth": {
       "name": "Obsidian Stealth",
@@ -41,3 +41,4 @@
     "15": "#795548"
   }
 }
+
