@@ -42,6 +42,15 @@ object StickDetector {
     private const val MIN_VOTES = 25
     private const val INLIER_TOL_DEG = 12f
 
+    // ---- Stik yang hanya terlihat sebagian (mis. stik keluar layar di bawah meja) ----
+    // Jalur normal (MIN_VOTES) tidak berubah. Kalau suara puncak kurang dari MIN_VOTES, stik tetap
+    // diterima hanya jika BERSIH: suara puncak >= PARTIAL_MIN_VOTES, >= 60% semua piksel warna-stik di
+    // jendela sejalur dengan puncak, inlier >= PARTIAL_MIN_INLIERS, dan ujung stik dekat bola putih.
+    private const val PARTIAL_MIN_VOTES = 8f
+    private const val PARTIAL_CONCENTRATION = 0.6f
+    private const val PARTIAL_MIN_INLIERS = 18
+    private const val PARTIAL_MAX_TIP_BALLR = 3.0f
+
     fun detect(
         buf: ByteBuffer,
         width: Int,
@@ -105,7 +114,13 @@ object StickDetector {
                 peak = i
             }
         }
-        if (peak < 0 || peakVotes < MIN_VOTES) return null
+        if (peak < 0 || peakVotes < PARTIAL_MIN_VOTES) return null
+        val partial = peakVotes < MIN_VOTES
+        if (partial) {
+            var total = 0f
+            for (i in 0 until BINS) total += counts[i]
+            if (total <= 0f || peakVotes / total < PARTIAL_CONCENTRATION) return null
+        }
         val peakCenter = peak * 0.5f - 180f + 0.25f
 
         // ---- Pass 2: hanya inlier sejalur +-12 deg dari puncak, rata-rata circular ----
@@ -151,7 +166,12 @@ object StickDetector {
             }
             y += STEP
         }
-        if (inliers < MIN_VOTES || sumWeight <= 0.0) return null
+        if (sumWeight <= 0.0) return null
+        if (partial) {
+            if (inliers < PARTIAL_MIN_INLIERS || tipDist > PARTIAL_MAX_TIP_BALLR * ballR) return null
+        } else if (inliers < MIN_VOTES) {
+            return null
+        }
 
         val stickDirRad = atan2(sumSin / sumWeight, sumCos / sumWeight)
         var stickDir = Math.toDegrees(stickDirRad).toFloat()
