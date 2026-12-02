@@ -176,6 +176,9 @@ class PredictorService : Service() {
     @Volatile private var stubBallNormX = 0f
     @Volatile private var stubBallNormY = 0f
     @Volatile private var stubUpdatedMs = 0L
+    // Kunci hasil garis putih: aim dan bola yang sama = garis game yang sama, jadi hasil dipertahankan
+    // (tidak kedaluwarsa 300 ms) dan selisih kecil diabaikan supaya garis target tidak bergoyang.
+    @Volatile private var stubKeyAimDeg = Float.NaN
     @Volatile private var dbgStubNote = "garis game: belum dicek"
     private var lastStubLogMs = 0L        // hanya diakses dari thread capture
 
@@ -185,6 +188,15 @@ class PredictorService : Service() {
     private val aimDeadbandStickDeg = 1.6f         // selisih sudut (hanya stik, kurang akurat) di bawah ini = diam
     private val aimStickOnlyIgnoreDeg = 3.0f       // hanya-stik diabaikan kalau garis putih baru terbaca
     private val aimLineHoldMs = 1500L
+
+    // Kunci sudut garis putih game. Begitu garis overlay pas dengan garis game, overlay menutupi garis putih
+    // itu sehingga AimRefiner tidak bisa membacanya; tanpa kunci, sudut pindah ke sudut stik (kurang akurat),
+    // garis game terbuka lagi, sudut loncat balik, tertutup lagi, dst (overlay "gerak-gerak"). Selama sudut
+    // stik masih searah (< aimStickOnlyIgnoreDeg) dan bola putih tidak pindah, sudut garis terakhir dipertahankan.
+    private var lastLineAngle = Float.NaN
+    private var lockCueX = Float.NaN
+    private var lockCueY = Float.NaN
+    private val aimLockCueMovePx = 4f
     private val cueDeadbandPx = 1.5f               // geser bola putih di bawah ini (px capture) = diam
 
     // ---- Stik / sudut bidik asli ----
@@ -597,7 +609,7 @@ class PredictorService : Service() {
                             stick
                         }
                         updateStickCueDiag(finalStick, cue.x * img.width, cue.y * img.height)
-                        handleStick(finalStick, refinedAngle != null)
+                        handleStick(finalStick, refinedAngle != null, cue.x * img.width, cue.y * img.height)
                         stickNs = SystemClock.elapsedRealtimeNanos() - sStart
 
                         val aim = detectedAim
@@ -1106,8 +1118,27 @@ class PredictorService : Service() {
             ball.position.x * w, ball.position.y * h, ballR, computedDeg
         )
         val now = SystemClock.uptimeMillis()
+        val aimNow = detectedAim?.aimAngleDeg ?: Float.NaN
+        var keySame = false
+        if (stubAngleDeg.isFinite() && !stubKeyAimDeg.isNaN() && !aimNow.isNaN()) {
+            var da = aimNow - stubKeyAimDeg
+            while (da > 180f) da -= 360f
+            while (da < -180f) da += 360f
+            keySame = kotlin.math.abs(da) < STUB_KEY_AIM_DEG &&
+                kotlin.math.abs(ball.position.x - stubBallNormX) < STUB_KEY_BALL_NORM &&
+                kotlin.math.abs(ball.position.y - stubBallNormY) < STUB_KEY_BALL_NORM
+        }
         if (stub != null) {
-            stubAngleDeg = stub.angleDeg
+            var angleNow = stub.angleDeg
+            if (keySame) {
+                var dd = stub.angleDeg - stubAngleDeg
+                while (dd > 180f) dd -= 360f
+                while (dd < -180f) dd += 360f
+                // Aim dan bola sama: selisih kecil = derau pembacaan, pertahankan hasil lama.
+                if (kotlin.math.abs(dd) < STUB_DEADBAND_DEG) angleNow = stubAngleDeg
+            }
+            stubAngleDeg = angleNow
+            stubKeyAimDeg = aimNow
             stubBallNormX = ball.position.x
             stubBallNormY = ball.position.y
             stubUpdatedMs = now
@@ -1121,6 +1152,11 @@ class PredictorService : Service() {
                 lastStubLogMs = now
                 Log.d(AIM_LOG_TAG, dbgStubNote)
             }
+        } else if (keySame) {
+            // Aim dan bola tidak berubah: garis game juga tidak berubah. Pertahankan hasil terakhir.
+            stubUpdatedMs = now
+            dbgStubNote = "garis game: tak terbaca frame ini, dikunci (aim dan bola sama) " +
+                "(${"%.1f".format(stubAngleDeg)})"
         } else {
             val fresh = now - stubUpdatedMs <= STUB_MAX_AGE_MS && stubAngleDeg.isFinite()
             if (!fresh) stubAngleDeg = Float.NaN
@@ -1167,13 +1203,35 @@ class PredictorService : Service() {
         }
     }
 
-    private fun handleStick(stick: StickState?, fromLine: Boolean = false) {
+    private fun handleStick(
+        stick: StickState?,
+        fromLine: Boolean = false,
+        cueX: Float = Float.NaN,
+        cueY: Float = Float.NaN
+    ) {
         if (stick != null) {
             stickMissCount = 0
             val now = SystemClock.uptimeMillis()
             if (fromLine) lastLineMs = now
             val prev = detectedAim
             val measured = stick.aimAngleDeg
+            // Bola putih pindah (giliran baru / bola digeser): lepas kunci sudut.
+            if (!lockCueX.isNaN() && !cueX.isNaN() &&
+                kotlin.math.hypot(cueX - lockCueX, cueY - lockCueY) > aimLockCueMovePx
+            ) {
+                lastLineAngle = Float.NaN
+            }
+            if (fromLine) {
+                lastLineAngle = measured
+                lockCueX = cueX
+                lockCueY = cueY
+            }
+            val lockDelta: Float = if (lastLineAngle.isNaN()) Float.MAX_VALUE else {
+                var d = measured - lastLineAngle
+                while (d > 180f) d -= 360f
+                while (d < -180f) d += 360f
+                kotlin.math.abs(d)
+            }
             val angle: Float = if (prev == null) {
                 measured
             } else {
@@ -1183,6 +1241,9 @@ class PredictorService : Service() {
                 val absDelta = kotlin.math.abs(delta)
                 val lineIsFresh = now - lastLineMs < aimLineHoldMs
                 when {
+                    // Garis putih tidak terbaca (biasanya tertutup overlay karena sudah pas) tapi sudut stik masih
+                    // searah dengan sudut garis terakhir: kunci sudut garis, jangan bergeser ke sudut stik.
+                    !fromLine && lockDelta < aimStickOnlyIgnoreDeg -> lastLineAngle
                     // Hanya stik (kurang akurat) padahal garis putih baru saja terbaca: abaikan selisih kecil
                     !fromLine && lineIsFresh && absDelta < aimStickOnlyIgnoreDeg -> prev.aimAngleDeg
                     // Tidak ada gerakan berarti: kunci sudut supaya garis tidak bergoyang
@@ -1204,6 +1265,7 @@ class PredictorService : Service() {
         } else {
             stickMissCount++
             if (stickMissCount >= Config.STICK_MISS_LIMIT && detectedAim != null) {
+                lastLineAngle = Float.NaN
                 detectedAim = null
                 overlayDirty = true
                 mainHandler.post { refreshStatus() }
@@ -1762,6 +1824,9 @@ class PredictorService : Service() {
         private const val COORD_LOG_TAG = "PP2_COORD"
         private const val TARGET_DETECT_INTERVAL_MS = 120L
         private const val STUB_MAX_AGE_MS = 300L    // hasil garis putih game dianggap basi setelah ini
+        private const val STUB_KEY_AIM_DEG = 0.6f   // aim berubah kurang dari ini = garis game yang sama
+        private const val STUB_KEY_BALL_NORM = 0.003f   // bola bergeser kurang dari ini (normalized) = sama
+        private const val STUB_DEADBAND_DEG = 1.2f  // selisih pembacaan lebih kecil dari ini (kunci sama) diabaikan
         private const val AIM_LOG_TAG = "PP2_AIM"
         private const val STICK_MISMATCH_PX = 10f   // selisih sumbu stik vs tengah bola putih yang dianggap mismatch
 
