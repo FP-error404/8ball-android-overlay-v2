@@ -2,6 +2,7 @@ package com.poolpredictor2.ui
 
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
+import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.ColorStateList
@@ -55,18 +56,11 @@ data class MenuStatus(
     val cueOk: Boolean
 )
 
-/**
- * Bubble mahkota yang bisa diseret; diketuk untuk membuka menu bertema Blood Moon
- * dengan tiga tab (Aiming, Power & Spin, HUD & Overlay).
- *
- * Semua ada dalam SATU jendela overlay yang ukurannya mengikuti isi (WRAP_CONTENT),
- * jadi sentuhan di luar bubble/menu tetap tembus ke game.
- */
 class OverlayMenu(
     private val context: Context,
     private val windowManager: WindowManager,
     private val layoutType: Int,
-    private val theme: ThemeManager.OverlayTheme,
+    private var theme: ThemeManager.OverlayTheme, // Diubah jadi var agar bisa refresh tema
     private val onRedraw: () -> Unit,
     private val onClose: () -> Unit,
     private val onSaveFrame: () -> Unit = {}
@@ -75,6 +69,9 @@ class OverlayMenu(
     private val handler = Handler(Looper.getMainLooper())
     private val density = context.resources.displayMetrics.density
     private var scale = OverlaySettings.overlayScale
+
+    // --- #11 THEME PICKER SUPPORT (Lokal, tanpa ubah constructor) ---
+    private val localThemeManager = ThemeManager(context)
 
     private var expanded = false
     private var currentTab = 0
@@ -86,6 +83,7 @@ class OverlayMenu(
     private lateinit var params: WindowManager.LayoutParams
 
     private var bubbleBox: View? = null
+    private var bubbleView: FrameLayout? = null
     private var miniText: TextView? = null
     private var statusDot: GradientDrawable? = null
     private var menuView: HorrorPanelLayout? = null
@@ -95,18 +93,20 @@ class OverlayMenu(
     private var statusLine2: TextView? = null
     private var statusLine3: TextView? = null
     private var tableFound: Boolean = false
+
+    // --- ANIMATOR FIELDS ---
     private var tableBlinkAnimator: ValueAnimator? = null
     private var bloodPulseAnimator: ValueAnimator? = null
+    private var bubbleIdleAnimator: ValueAnimator? = null // #8
     private val lockedBadges = mutableListOf<LockedBloodBadge>()
 
-    // Palet Blood Moon Horror (merah darah tua + bara crimson)
-    private val abyssBlack = Color.parseColor("#060000")
-    private val driedBlood = Color.parseColor("#3B0006")
-    private val deepBlood = Color.parseColor("#7A000C")
-    private val freshBlood = Color.parseColor("#C80815")
-    private val bloodEmber = Color.parseColor("#FF2A2A")
-    private val disabledColor get() = theme.textDisabled
-    private val offTrack = Color.parseColor("#0A0102")
+    // Palet diambil langsung dari theme
+    private val abyssBlack get() = theme.background
+    private val driedBlood get() = theme.border
+    private val deepBlood get() = theme.accent
+    private val freshBlood get() = theme.highlight
+    private val bloodEmber get() = theme.glow
+    private val offTrack get() = theme.trackOff
     private val okGreen get() = theme.success
     private val warnYellow get() = theme.warning
 
@@ -135,6 +135,7 @@ class OverlayMenu(
         handler.removeCallbacksAndMessages(null)
         tableBlinkAnimator?.cancel()
         bloodPulseAnimator?.cancel()
+        bubbleIdleAnimator?.cancel() // #8
         lockedBadges.forEach { it.stopPulse() }
         lockedBadges.clear()
         if (::root.isInitialized) {
@@ -194,7 +195,7 @@ class OverlayMenu(
     private fun startAnimations() {
         if (tableBlinkAnimator == null) {
             tableBlinkAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 950L
+                duration = theme.blinkDurationMs
                 repeatCount = ValueAnimator.INFINITE
                 repeatMode = ValueAnimator.RESTART
                 interpolator = LinearInterpolator()
@@ -214,7 +215,7 @@ class OverlayMenu(
         }
         if (bloodPulseAnimator == null) {
             bloodPulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 1800L
+                duration = theme.pulseDurationMs
                 repeatCount = ValueAnimator.INFINITE
                 repeatMode = ValueAnimator.RESTART
                 interpolator = LinearInterpolator()
@@ -222,6 +223,23 @@ class OverlayMenu(
                     val t = anim.animatedValue as Float
                     val wave = ((sin(t * Math.PI * 2.0) + 1.0) * 0.5).toFloat()
                     menuView?.setBloodPulse(wave)
+                }
+                start()
+            }
+        }
+        // #8 Idle Breathing Animation
+        if (bubbleIdleAnimator == null) {
+            bubbleIdleAnimator = ValueAnimator.ofFloat(1f, 1.06f).apply {
+                duration = theme.pulseDurationMs
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                interpolator = DecelerateInterpolator(1.5f)
+                addUpdateListener { anim ->
+                    if (!expanded && bubbleView?.visibility == View.VISIBLE) {
+                        val s = anim.animatedValue as Float
+                        bubbleView?.scaleX = s
+                        bubbleView?.scaleY = s
+                    }
                 }
                 start()
             }
@@ -234,12 +252,14 @@ class OverlayMenu(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.KITKAT) return
         try { bloodPulseAnimator?.pause() } catch (_: Exception) {}
         try { tableBlinkAnimator?.pause() } catch (_: Exception) {}
+        try { bubbleIdleAnimator?.pause() } catch (_: Exception) {}
     }
 
     private fun resumeAnimators() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.KITKAT) return
         try { bloodPulseAnimator?.resume() } catch (_: Exception) {}
         try { tableBlinkAnimator?.resume() } catch (_: Exception) {}
+        try { bubbleIdleAnimator?.resume() } catch (_: Exception) {}
     }
 
     private fun haptic(ms: Long = 15L) {
@@ -248,15 +268,12 @@ class OverlayMenu(
             val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
             if (!vibrator.hasVibrator()) return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator.vibrate(
-                    VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE)
-                )
+                vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
             } else {
                 @Suppress("DEPRECATION")
                 vibrator.vibrate(ms)
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     private fun saveBubblePosition() {
@@ -266,8 +283,7 @@ class OverlayMenu(
                 .putInt(KEY_BUBBLE_X, params.x)
                 .putInt(KEY_BUBBLE_Y, params.y)
                 .apply()
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     private fun snapBubbleToEdge() {
@@ -297,21 +313,22 @@ class OverlayMenu(
     private fun flashCaptureMessage(msg: String) {
         if (msg.isEmpty() || !::root.isInitialized) return
         try {
+            val flashBg = Color.argb(
+                0xCC, Color.red(theme.panelSecondary), Color.green(theme.panelSecondary), Color.blue(theme.panelSecondary)
+            )
             val tv = TextView(context).apply {
                 text = msg
                 textSize = 10f * scale
-                setTextColor(Color.WHITE)
+                setTextColor(theme.textPrimary)
                 setTypeface(typeface, Typeface.BOLD)
                 setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#CC1A0104"))
+                    setColor(flashBg)
                     cornerRadius = dp(8f).toFloat()
                 }
             }
             val lp = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL
             )
             lp.topMargin = dp(8f)
             root.addView(tv, lp)
@@ -319,10 +336,12 @@ class OverlayMenu(
             tv.animate().alpha(0f).setStartDelay(2500L).setDuration(400L)
                 .withEndAction {
                     try { root.removeView(tv) } catch (_: Exception) {}
-                }
-                .start()
-        } catch (_: Exception) {
-        }
+                    if (captureMessage == msg) {
+                        captureMessage = ""
+                        applyStatus()
+                    }
+                }.start()
+        } catch (_: Exception) {}
     }
 
     private fun dp(v: Float): Int = (v * density * scale + 0.5f).toInt().coerceAtLeast(1)
@@ -332,13 +351,6 @@ class OverlayMenu(
         @Suppress("DEPRECATION")
         windowManager.defaultDisplay.getRealMetrics(dm)
         return Pair(dm.widthPixels, dm.heightPixels)
-    }
-
-    private fun blend(a: Int, b: Int, t: Float): Int {
-        val r = (Color.red(a) * (1 - t) + Color.red(b) * t).toInt()
-        val g = (Color.green(a) * (1 - t) + Color.green(b) * t).toInt()
-        val bl = (Color.blue(a) * (1 - t) + Color.blue(b) * t).toInt()
-        return Color.rgb(r, g, bl)
     }
 
     private fun rounded(color: Int, radiusDp: Float, strokeColor: Int = 0, strokeDp: Float = 0f) =
@@ -362,7 +374,13 @@ class OverlayMenu(
         bubbleBox?.visibility = if (expanded) View.GONE else View.VISIBLE
         menuView?.visibility = if (expanded) View.VISIBLE else View.GONE
         miniText?.visibility = if (OverlaySettings.infoHud && !expanded) View.VISIBLE else View.GONE
-        if (expanded) resumeAnimators() else pauseAnimators()
+        if (expanded) {
+            resumeAnimators()
+            try { bubbleIdleAnimator?.pause() } catch (_: Exception) {}
+        } else {
+            pauseAnimators()
+            try { bubbleIdleAnimator?.resume() } catch (_: Exception) {}
+        }
     }
 
     private fun buildBubble(): View {
@@ -378,6 +396,8 @@ class OverlayMenu(
                 setStroke(dp(2f), freshBlood)
             }
         }
+        bubbleView = bubble // Assign untuk animasi #8
+
         val logo = logoView(paddingDp = 5f)
         bubble.addView(logo, FrameLayout.LayoutParams(dp(50f), dp(50f)))
 
@@ -389,24 +409,20 @@ class OverlayMenu(
         }
         dot.background = dotDrawable
         statusDot = dotDrawable
-        bubble.addView(
-            dot,
-            FrameLayout.LayoutParams(dp(14f), dp(14f), Gravity.BOTTOM or Gravity.END)
-        )
+        bubble.addView(dot, FrameLayout.LayoutParams(dp(14f), dp(14f), Gravity.BOTTOM or Gravity.END))
 
+        val miniBg = Color.argb(225, Color.red(theme.panel), Color.green(theme.panel), Color.blue(theme.panel))
         val mini = TextView(context).apply {
             setTextColor(theme.textPrimary)
             textSize = 10f * scale
             setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
-            background = rounded(Color.argb(225, 12, 1, 3), 8f, deepBlood, 1f)
+            background = rounded(miniBg, 8f, deepBlood, 1f)
             text = "—"
         }
         miniText = mini
 
         box.addView(bubble, LinearLayout.LayoutParams(dp(50f), dp(50f)))
-        val lp = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        )
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         lp.leftMargin = dp(6f)
         box.addView(mini, lp)
 
@@ -450,22 +466,19 @@ class OverlayMenu(
                 clipToOutline = true
                 outlineProvider = topRoundedOutline(topClipR)
             }
-            frame.addView(
-                banner,
-                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, bannerHeight)
-            )
+            frame.addView(banner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, bannerHeight))
 
-            // Vignette darah halus di tepi bawah banner supaya nyatu mulus sama panel gelap
             val vignette = View(context).apply {
                 background = GradientDrawable(
                     GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(Color.TRANSPARENT, Color.argb(120, 10, 0, 2), abyssBlack)
+                    intArrayOf(
+                        Color.TRANSPARENT,
+                        Color.argb(120, Color.red(abyssBlack), Color.green(abyssBlack), Color.blue(abyssBlack)),
+                        abyssBlack
+                    )
                 )
             }
-            frame.addView(
-                vignette,
-                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(24f), Gravity.BOTTOM)
-            )
+            frame.addView(vignette, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(24f), Gravity.BOTTOM))
 
             val buttons = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -476,14 +489,12 @@ class OverlayMenu(
             clp.leftMargin = dp(6f)
             buttons.addView(closeBtn, clp)
             val blp = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END
             )
             blp.topMargin = dp(6f)
             blp.rightMargin = dp(6f)
             frame.addView(buttons, blp)
-            attachDragOnly(frame)
+            attachDragOnly(frame, snapOnDrag = false)
             headerView = frame
         } else {
             val header = LinearLayout(context).apply {
@@ -501,34 +512,19 @@ class OverlayMenu(
             val clp = LinearLayout.LayoutParams(dp(35f), dp(35f))
             clp.leftMargin = dp(6f)
             header.addView(closeBtn, clp)
-            attachDragOnly(header)
+            attachDragOnly(header, snapOnDrag = false)
             headerView = header
         }
-        menu.addView(
-            headerView,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        )
+        menu.addView(headerView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         if (bannerDrawable != null) {
-            menu.addView(
-                captionText(centered = true),
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                )
-            )
+            menu.addView(captionText(centered = true), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
 
         val body = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10f), dp(2f), dp(10f), dp(8f))
         }
-        menu.addView(
-            body,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        )
+        menu.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         val tabs = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -551,6 +547,7 @@ class OverlayMenu(
                 addView(icon, ilp)
                 addView(tv)
                 setOnClickListener {
+                    if (currentTab != index) haptic(10L)
                     currentTab = index
                     refreshTabs()
                     fillContent()
@@ -562,9 +559,7 @@ class OverlayMenu(
             lp.rightMargin = dp(4f)
             tabs.addView(tab, lp)
         }
-        val tabsLp = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        )
+        val tabsLp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         tabsLp.topMargin = dp(6f)
         body.addView(tabs, tabsLp)
 
@@ -582,7 +577,7 @@ class OverlayMenu(
 
         val statusBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(Color.parseColor("#0D0002"), 8f, deepBlood, 1.2f)
+            background = rounded(theme.panel, 8f, deepBlood, 1.2f)
             setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
             setOnClickListener {
                 debugExpanded = !debugExpanded
@@ -592,9 +587,7 @@ class OverlayMenu(
         statusLine1 = statusLine(statusBox)
         statusLine2 = statusLine(statusBox)
         statusLine3 = statusLine(statusBox)
-        val stLp = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        )
+        val stLp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         stLp.topMargin = dp(6f)
         body.addView(statusBox, stLp)
 
@@ -604,16 +597,13 @@ class OverlayMenu(
         return menu
     }
 
-    /** Muat gambar dari assets/ - gak lewat R.drawable, jadi gak peduli header PNG/JPG/WebP. */
     private fun loadDrawable(fileName: String): Drawable? =
         try {
             context.assets.open(fileName).use { input ->
                 val bitmap = BitmapFactory.decodeStream(input)
                 if (bitmap != null) BitmapDrawable(context.resources, bitmap) else null
             }
-        } catch (_: Throwable) {
-            null
-        }
+        } catch (_: Throwable) { null }
 
     private val ovalOutline = object : ViewOutlineProvider() {
         override fun getOutline(view: View, outline: Outline) {
@@ -633,7 +623,6 @@ class OverlayMenu(
         }
     }
 
-    /** Logo tengkorak FP-error404. Jika gambar gagal dimuat, kembali ke mahkota gambar-kode. */
     private fun logoView(paddingDp: Float): View {
         val d = loadDrawable("logo_fp.png") ?: return CrownView(context)
         return ImageView(context).apply {
@@ -655,7 +644,7 @@ class OverlayMenu(
         }
 
         val editionView = TextView(context).apply {
-            text = "FP-error404 • BLOOD MOON EDITION"
+            text = "FP-error404 • ${theme.name.uppercase()} EDITION"
             setTextColor(bloodEmber)
             textSize = 10.5f * scale
             letterSpacing = 0.06f
@@ -682,12 +671,12 @@ class OverlayMenu(
         TextView(context).apply {
             text = label
             gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#FFE8EA"))
+            setTextColor(theme.textPrimary)
             textSize = textSp * scale
             setTypeface(typeface, Typeface.BOLD)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#1F0105"))
+                setColor(theme.panel)
                 setStroke(dp(1.6f), freshBlood)
             }
             minimumWidth = dp(sizeDp)
@@ -700,21 +689,20 @@ class OverlayMenu(
             val active = (i == currentTab)
             if (active) {
                 tab.background = GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(freshBlood, deepBlood)
+                    GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(freshBlood, deepBlood)
                 ).apply {
                     cornerRadius = dp(16f).toFloat()
                     setStroke(dp(1f), bloodEmber)
                 }
             } else {
-                tab.background = rounded(Color.parseColor("#140103"), 16f, driedBlood, 1f)
+                tab.background = rounded(theme.panel, 16f, driedBlood, 1f)
             }
             for (c in 0 until tab.childCount) {
                 val child = tab.getChildAt(c)
                 if (child is TextView) {
-                    child.setTextColor(if (active) Color.parseColor("#FFF0F2") else theme.textSecondary)
+                    child.setTextColor(if (active) theme.textPrimary else theme.textSecondary)
                 } else if (child is TabIconView) {
-                    child.setActive(active)
+                    child.setActive(active) // #9
                 }
             }
         }
@@ -727,12 +715,10 @@ class OverlayMenu(
         list.removeAllViews()
         when (currentTab) {
             0 -> {
-                list.addView(toggleRow("Long Line / Full Guideline", "Garis dari bola putih",
-                    OverlaySettings.longGuideline) {
+                list.addView(toggleRow("Long Line / Full Guideline", "Garis dari bola putih", OverlaySettings.longGuideline) {
                     OverlaySettings.longGuideline = it; onRedraw()
                 })
-                list.addView(toggleRow("Ghost Ball / Prediction", "Cincin ghost ball & garis bola target",
-                    OverlaySettings.ghostBall) {
+                list.addView(toggleRow("Ghost Ball / Prediction", "Cincin ghost ball & garis bola target", OverlaySettings.ghostBall) {
                     OverlaySettings.ghostBall = it; onRedraw()
                 })
                 list.addView(lockedRow("Best Shot Solver", "Rekomendasi tembakan terbaik"))
@@ -742,48 +728,57 @@ class OverlayMenu(
                 list.addView(lockedRow("Cue Ball Leave Marker", "Posisi bola putih setelah tembakan"))
             }
             1 -> {
-                list.addView(sliderRow("Cue Power", "Kekuatan stik (simulasi)", 5, 100,
-                    (OverlaySettings.cuePower * 100).toInt(), { "$it%" }, {
-                        OverlaySettings.cuePower = it / 100f; onRedraw()
-                    }))
-                list.addView(sliderRow("Sudut Manual", "Dipakai jika stik tidak terlihat", 0, 360,
-                    (OverlaySettings.manualAngleDeg + 180f).toInt(), { "${it - 180}°" }, {
-                        OverlaySettings.manualAngleDeg = it - 180f; onRedraw()
-                    }))
-                list.addView(sliderRow("Aim Speed", "Kecepatan sudut mengikuti stik", 20, 100,
-                    (OverlaySettings.aimSpeed * 100).toInt(), { "$it%" }, {
-                        OverlaySettings.aimSpeed = it / 100f
-                    }))
+                list.addView(sliderRow("Cue Power", "Kekuatan stik (simulasi)", 5, 100, (OverlaySettings.cuePower * 100).toInt(), { "$it%" }, {
+                    OverlaySettings.cuePower = it / 100f; onRedraw()
+                }))
+                list.addView(sliderRow("Sudut Manual", "Dipakai jika stik tidak terlihat", 0, 360, (OverlaySettings.manualAngleDeg + 180f).toInt(), { "${it - 180}°" }, {
+                    OverlaySettings.manualAngleDeg = it - 180f; onRedraw()
+                }))
+                list.addView(sliderRow("Aim Speed", "Kecepatan sudut mengikuti stik", 20, 100, (OverlaySettings.aimSpeed * 100).toInt(), { "$it%" }, {
+                    OverlaySettings.aimSpeed = it / 100f
+                }))
                 list.addView(lockedRow("Swerve (Spin)", "Atur spin bola putih"))
                 list.addView(lockedRow("Throw / Contact Deviation", "Pergeseran kontak"))
                 list.addView(lockedRow("Prediction Depth", "Kedalaman perhitungan pantulan"))
             }
             else -> {
-                list.addView(toggleRow("Info HUD", "Ringkasan status di samping bubble",
-                    OverlaySettings.infoHud) {
+                list.addView(toggleRow("Info HUD", "Ringkasan status di samping bubble", OverlaySettings.infoHud) {
                     OverlaySettings.infoHud = it; applyVisibility(); applyStatus()
                 })
-                list.addView(toggleRow("Sembunyikan Overlay", "Sembunyikan garis & penanda (deteksi tetap jalan)",
-                    OverlaySettings.overlayHidden) {
+                list.addView(toggleRow("Sembunyikan Overlay", "Sembunyikan garis & penanda (deteksi tetap jalan)", OverlaySettings.overlayHidden) {
                     OverlaySettings.overlayHidden = it; onRedraw()
                 })
-                list.addView(toggleRow("Tutup Otomatis", "Menu menutup sendiri saat tidak disentuh",
-                    OverlaySettings.autoCollapse) {
+                list.addView(toggleRow("Tutup Otomatis", "Menu menutup sendiri saat tidak disentuh", OverlaySettings.autoCollapse) {
                     OverlaySettings.autoCollapse = it
                 })
-                list.addView(toggleRow("Mode Diagnostik", "Jumlah bola, status stik & waktu deteksi di atas meja",
-                    OverlaySettings.diagnostics) {
+                list.addView(toggleRow("Mode Diagnostik", "Jumlah bola, status stik & waktu deteksi di atas meja", OverlaySettings.diagnostics) {
                     OverlaySettings.diagnostics = it; onRedraw()
                 })
-                list.addView(actionRow("Simpan Frame", "Frame mentah + anotasi deteksi ke Galeri (1 detik setelah ditekan)",
-                    "SIMPAN") {
+                list.addView(actionRow("Simpan Frame", "Frame mentah + anotasi deteksi ke Galeri (1 detik setelah ditekan)", "SIMPAN") {
                     collapse()
                     onSaveFrame()
                 })
-                list.addView(sliderRow("Skala Overlay", "Ukuran bubble & menu", 80, 130,
-                    (OverlaySettings.overlayScale * 100).toInt(), { "$it%" }, {
-                        OverlaySettings.overlayScale = it / 100f
-                    }, onStop = { rebuildForScale() }))
+                list.addView(sliderRow("Skala Overlay", "Ukuran bubble & menu", 80, 130, (OverlaySettings.overlayScale * 100).toInt(), { "$it%" }, {
+                    OverlaySettings.overlayScale = it / 100f
+                }, onStop = { rebuildForScale() }))
+
+                // --- #11 THEME PICKER UI ---
+                list.addView(sectionDivider("TEMA OVERLAY"))
+                localThemeManager.listThemes().forEach { info ->
+                    list.addView(themePickerRow(info, info.key == localThemeManager.getCurrentKey()) { key ->
+                        if (localThemeManager.switchTheme(key)) {
+                            haptic(20L)
+                            theme = localThemeManager.currentTheme
+                            val wasExpanded = expanded
+                            build()
+                            if (wasExpanded) {
+                                expanded = true
+                                applyVisibility()
+                            }
+                            onRedraw()
+                        }
+                    })
+                }
             }
         }
         startAnimations()
@@ -793,37 +788,29 @@ class OverlayMenu(
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
-        background = rounded(Color.parseColor("#130103"), 8f, Color.parseColor("#2E0006"), 1f)
-        layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).also { it.bottomMargin = dp(4f) }
+        background = rounded(theme.panelSecondary, 8f, theme.border, 1f)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).also { it.bottomMargin = dp(4f) }
     }
 
     private fun titleBlock(title: String, subtitle: String, locked: Boolean): LinearLayout {
         val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         col.addView(TextView(context).apply {
             text = title
-            setTextColor(if (locked) Color.parseColor("#7D5A60") else theme.textPrimary)
+            setTextColor(if (locked) theme.textDisabled else theme.textPrimary)
             textSize = 12f * scale
             if (!locked) setTypeface(typeface, Typeface.BOLD)
         })
         col.addView(TextView(context).apply {
             text = subtitle
-            setTextColor(if (locked) Color.parseColor("#54383D") else theme.textSecondary)
+            setTextColor(if (locked) theme.textDisabled else theme.textSecondary)
             textSize = 9f * scale
         })
         return col
     }
 
-    private fun toggleRow(
-        title: String,
-        subtitle: String,
-        checked: Boolean,
-        onChange: (Boolean) -> Unit
-    ): View {
+    private fun toggleRow(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit): View {
         val row = rowContainer()
-        row.addView(titleBlock(title, subtitle, false),
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(titleBlock(title, subtitle, false), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val sw = SwitchView(context, checked, onChange)
         val slp = LinearLayout.LayoutParams(dp(48f), dp(26f))
         slp.leftMargin = dp(8f)
@@ -833,11 +820,10 @@ class OverlayMenu(
 
     private fun actionRow(title: String, subtitle: String, label: String, onClick: () -> Unit): View {
         val row = rowContainer()
-        row.addView(titleBlock(title, subtitle, false),
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(titleBlock(title, subtitle, false), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(TextView(context).apply {
             text = label
-            setTextColor(Color.parseColor("#FFE8EA"))
+            setTextColor(theme.textPrimary)
             textSize = 10f * scale
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
@@ -848,25 +834,28 @@ class OverlayMenu(
         return row
     }
 
+    // --- #10 LOCKED SHAKE + HAPTIC ---
     private fun lockedRow(title: String, subtitle: String): View {
         val row = rowContainer()
-        row.addView(titleBlock(title, subtitle, true),
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(titleBlock(title, subtitle, true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val badge = LockedBloodBadge(context)
         lockedBadges.add(badge)
         row.addView(badge, LinearLayout.LayoutParams(dp(74f), dp(28f)))
+        
+        row.setOnClickListener {
+            haptic(30L)
+            ObjectAnimator.ofFloat(row, "translationX", 0f, 6f, -6f, 4f, -4f, 0f).apply {
+                duration = 220L
+                interpolator = DecelerateInterpolator()
+                start()
+            }
+        }
         return row
     }
 
     private fun sliderRow(
-        title: String,
-        subtitle: String,
-        minV: Int,
-        maxV: Int,
-        value: Int,
-        format: (Int) -> String,
-        onChange: (Int) -> Unit,
-        onStop: (() -> Unit)? = null
+        title: String, subtitle: String, minV: Int, maxV: Int, value: Int,
+        format: (Int) -> String, onChange: (Int) -> Unit, onStop: (() -> Unit)? = null
     ): View {
         val row = rowContainer()
         row.orientation = LinearLayout.VERTICAL
@@ -876,8 +865,7 @@ class OverlayMenu(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        top.addView(titleBlock(title, subtitle, false),
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(titleBlock(title, subtitle, false), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val valueText = TextView(context).apply {
             text = format(value)
             setTextColor(bloodEmber)
@@ -885,9 +873,7 @@ class OverlayMenu(
             setTypeface(typeface, Typeface.BOLD)
         }
         top.addView(valueText)
-        row.addView(top, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
+        row.addView(top, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         val bar = SeekBar(context).apply {
             this.max = maxV - minV
@@ -904,9 +890,55 @@ class OverlayMenu(
                 override fun onStopTrackingTouch(sb: SeekBar?) { onStop?.invoke() }
             })
         }
-        row.addView(bar, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
+        row.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        return row
+    }
+
+    // --- HELPER THEME PICKER ---
+    private fun sectionDivider(title: String): View = TextView(context).apply {
+        text = title
+        setTextColor(theme.textSecondary)
+        textSize = 9.5f * scale
+        setTypeface(typeface, Typeface.BOLD)
+        letterSpacing = 0.08f
+        setPadding(dp(4f), dp(10f), dp(4f), dp(4f))
+    }
+
+    private fun themePickerRow(info: ThemeManager.ThemeInfo, isActive: Boolean, onClick: (String) -> Unit): View {
+        val row = rowContainer()
+        val swatch = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(View(context).apply { background = rounded(info.accent, 3f) }, LinearLayout.LayoutParams(dp(14f), dp(14f)).also { it.rightMargin = dp(3f) })
+            addView(View(context).apply { background = rounded(info.highlight, 3f) }, LinearLayout.LayoutParams(dp(14f), dp(14f)))
+        }
+        row.addView(swatch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).also { it.rightMargin = dp(10f) })
+
+        val titleCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        titleCol.addView(TextView(context).apply {
+            text = info.name
+            setTextColor(if (isActive) theme.highlight else theme.textPrimary)
+            textSize = 12f * scale
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        if (info.description.isNotEmpty()) {
+            titleCol.addView(TextView(context).apply {
+                text = info.description
+                setTextColor(theme.textSecondary)
+                textSize = 9f * scale
+            })
+        }
+        row.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        if (isActive) {
+            row.addView(TextView(context).apply {
+                text = "✓"
+                setTextColor(theme.success)
+                textSize = 14f * scale
+                setTypeface(typeface, Typeface.BOLD)
+            })
+        }
+
+        row.setOnClickListener { if (!isActive) onClick(info.key) }
         return row
     }
 
@@ -923,17 +955,10 @@ class OverlayMenu(
             menu.scaleY = 0.82f
             menu.pivotX = 0f
             menu.pivotY = 0f
-            menu.animate()
-                .alpha(1f).scaleX(1f).scaleY(1f)
-                .setDuration(240L)
-                .setInterpolator(DecelerateInterpolator(1.6f))
-                .start()
+            menu.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(240L).setInterpolator(DecelerateInterpolator(1.6f)).start()
         }
         if (bubble != null && bubble.visibility == View.VISIBLE) {
-            bubble.animate().alpha(0f).scaleX(0.6f).scaleY(0.6f)
-                .setDuration(160L)
-                .withEndAction { if (expanded) bubble.visibility = View.GONE }
-                .start()
+            bubble.animate().alpha(0f).scaleX(0.6f).scaleY(0.6f).setDuration(160L).withEndAction { if (expanded) bubble.visibility = View.GONE }.start()
         }
         miniText?.visibility = View.GONE
         resumeAnimators()
@@ -950,19 +975,14 @@ class OverlayMenu(
         val menu = menuView
         val bubble = bubbleBox
         if (menu != null) {
-            menu.animate().alpha(0f).scaleX(0.82f).scaleY(0.82f)
-                .setDuration(200L)
-                .withEndAction { if (!expanded) menu.visibility = View.GONE }
-                .start()
+            menu.animate().alpha(0f).scaleX(0.82f).scaleY(0.82f).setDuration(200L).withEndAction { if (!expanded) menu.visibility = View.GONE }.start()
         }
         if (bubble != null) {
             bubble.visibility = View.VISIBLE
             bubble.alpha = 0f
             bubble.scaleX = 0.6f
             bubble.scaleY = 0.6f
-            bubble.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                .setDuration(200L)
-                .start()
+            bubble.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(200L).start()
         }
         miniText?.visibility = if (OverlaySettings.infoHud) View.VISIBLE else View.GONE
         pauseAnimators()
@@ -1000,7 +1020,7 @@ class OverlayMenu(
         }
     }
 
-    private fun attachDragAndTap(target: View, onTap: () -> Unit) {
+    private fun attachDragAndTap(target: View, onTap: () -> Unit, snapOnDrag: Boolean = true) {
         val slop = 10f * density
         var startX = 0
         var startY = 0
@@ -1010,11 +1030,7 @@ class OverlayMenu(
         target.setOnTouchListener { _, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = params.x
-                    startY = params.y
-                    downX = e.rawX
-                    downY = e.rawY
-                    moved = false
+                    startX = params.x; startY = params.y; downX = e.rawX; downY = e.rawY; moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -1022,15 +1038,14 @@ class OverlayMenu(
                     val dy = e.rawY - downY
                     if (!moved && hypot(dx, dy) > slop) moved = true
                     if (moved) {
-                        params.x = startX + dx.toInt()
-                        params.y = startY + dy.toInt()
+                        params.x = startX + dx.toInt(); params.y = startY + dy.toInt()
                         try { windowManager.updateViewLayout(root, params) } catch (_: Exception) {}
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     if (moved) {
-                        snapBubbleToEdge()
+                        if (snapOnDrag) snapBubbleToEdge() else saveBubblePosition()
                     } else {
                         onTap()
                     }
@@ -1041,8 +1056,8 @@ class OverlayMenu(
         }
     }
 
-    private fun attachDragOnly(target: View) {
-        attachDragAndTap(target, onTap = {})
+    private fun attachDragOnly(target: View, snapOnDrag: Boolean = true) {
+        attachDragAndTap(target, onTap = {}, snapOnDrag = snapOnDrag)
     }
 
     private inner class MenuRoot(ctx: Context) : FrameLayout(ctx) {
@@ -1052,22 +1067,15 @@ class OverlayMenu(
         }
     }
 
-    /** Panel menu utama dengan sudut melengkung penuh, aura darah, dan border merah berdenyut. */
-    private inner class HorrorPanelLayout(
-        ctx: Context,
-        private val cornerRadiusPx: Float
-    ) : LinearLayout(ctx) {
+    private inner class HorrorPanelLayout(ctx: Context, private val cornerRadiusPx: Float) : LinearLayout(ctx) {
         private val splatterPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dp(2f).toFloat()
         }
         private val panelBg = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.parseColor("#180104"), abyssBlack, Color.parseColor("#100002"))
-        ).apply {
-            cornerRadius = cornerRadiusPx
-        }
+            GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(theme.panelSecondary, abyssBlack, theme.panel)
+        ).apply { cornerRadius = cornerRadiusPx }
         private var pulseWave = 0.5f
 
         init {
@@ -1089,47 +1097,33 @@ class OverlayMenu(
             if (w <= 0f || h <= 0f) return
 
             val glowAlpha = (32 + (pulseWave * 44).toInt()).coerceIn(0, 255)
+            val glowR = Color.red(theme.glow)
+            val glowG = Color.green(theme.glow)
+            val glowB = Color.blue(theme.glow)
+            val accentR = Color.red(theme.accent)
+            val accentG = Color.green(theme.accent)
+            val accentB = Color.blue(theme.accent)
+
             splatterPaint.shader = RadialGradient(
                 w * 0.92f, h * 0.08f, w * 0.48f,
-                intArrayOf(Color.argb(glowAlpha, 210, 10, 24), Color.TRANSPARENT),
-                null,
-                Shader.TileMode.CLAMP
+                intArrayOf(Color.argb(glowAlpha, glowR, glowG, glowB), Color.TRANSPARENT), null, Shader.TileMode.CLAMP
             )
             canvas.drawRect(0f, 0f, w, h, splatterPaint)
 
             splatterPaint.shader = RadialGradient(
                 w * 0.08f, h * 0.94f, w * 0.45f,
-                intArrayOf(Color.argb((glowAlpha * 0.85f).toInt(), 160, 0, 14), Color.TRANSPARENT),
-                null,
-                Shader.TileMode.CLAMP
+                intArrayOf(Color.argb((glowAlpha * 0.85f).toInt(), accentR, accentG, accentB), Color.TRANSPARENT), null, Shader.TileMode.CLAMP
             )
             canvas.drawRect(0f, 0f, w, h, splatterPaint)
 
             val strokeAlpha = (155 + (pulseWave * 100).toInt()).coerceIn(0, 255)
-            borderPaint.color = Color.argb(
-                strokeAlpha,
-                Color.red(freshBlood),
-                Color.green(freshBlood),
-                Color.blue(freshBlood)
-            )
+            borderPaint.color = Color.argb(strokeAlpha, Color.red(freshBlood), Color.green(freshBlood), Color.blue(freshBlood))
             val inset = borderPaint.strokeWidth * 0.5f
-            canvas.drawRoundRect(
-                inset,
-                inset,
-                w - inset,
-                h - inset,
-                cornerRadiusPx,
-                cornerRadiusPx,
-                borderPaint
-            )
+            canvas.drawRoundRect(inset, inset, w - inset, h - inset, cornerRadiusPx, cornerRadiusPx, borderPaint)
         }
     }
 
-    private inner class SwitchView(
-        ctx: Context,
-        private var checked: Boolean,
-        private val onChange: (Boolean) -> Unit
-    ) : View(ctx) {
+    private inner class SwitchView(ctx: Context, private var checked: Boolean, private val onChange: (Boolean) -> Unit) : View(ctx) {
         private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -1155,21 +1149,16 @@ class OverlayMenu(
             val w = width.toFloat()
             val h = height.toFloat()
             if (checked) {
-                trackPaint.shader = LinearGradient(
-                    0f, 0f, w, h,
-                    intArrayOf(deepBlood, freshBlood),
-                    null,
-                    Shader.TileMode.CLAMP
-                )
+                trackPaint.shader = LinearGradient(0f, 0f, w, h, intArrayOf(deepBlood, freshBlood), null, Shader.TileMode.CLAMP)
                 trackPaint.setShadowLayer(dp(7f).toFloat(), 0f, 0f, freshBlood)
                 borderPaint.color = bloodEmber
-                knobPaint.color = Color.parseColor("#FFF0F2")
+                knobPaint.color = theme.textPrimary
             } else {
                 trackPaint.shader = null
                 trackPaint.clearShadowLayer()
                 trackPaint.color = offTrack
                 borderPaint.color = driedBlood
-                knobPaint.color = Color.parseColor("#6E5056")
+                knobPaint.color = theme.textDisabled
             }
             canvas.drawRoundRect(1f, 1f, w - 1f, h - 1f, h / 2f, h / 2f, trackPaint)
             canvas.drawRoundRect(1f, 1f, w - 1f, h - 1f, h / 2f, h / 2f, borderPaint)
@@ -1180,21 +1169,36 @@ class OverlayMenu(
         }
     }
 
-    private inner class TabIconView(
-        ctx: Context,
-        private val kind: Int,
-        private var active: Boolean
-    ) : View(ctx) {
+    // --- #9 TAB ICON CROSS-FADE ---
+    private inner class TabIconView(ctx: Context, private val kind: Int, private var active: Boolean) : View(ctx) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dp(1.5f).toFloat()
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
+        private var colorProgress = if (active) 1f else 0f
+        private var animator: ValueAnimator? = null
 
         fun setActive(isActive: Boolean) {
+            if (active == isActive) return
             active = isActive
-            invalidate()
+            animator?.cancel()
+            animator = ValueAnimator.ofFloat(colorProgress, if (isActive) 1f else 0f).apply {
+                duration = 180L
+                addUpdateListener {
+                    colorProgress = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        private fun lerpColor(from: Int, to: Int, t: Float): Int {
+            val r = (Color.red(from) * (1 - t) + Color.red(to) * t).toInt()
+            val g = (Color.green(from) * (1 - t) + Color.green(to) * t).toInt()
+            val b = (Color.blue(from) * (1 - t) + Color.blue(to) * t).toInt()
+            return Color.rgb(r, g, b)
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1203,7 +1207,7 @@ class OverlayMenu(
             val cx = width / 2f
             val cy = height / 2f
             val r = s * 0.42f
-            paint.color = if (active) Color.parseColor("#FFF0F2") else theme.textSecondary
+            paint.color = lerpColor(theme.textSecondary, theme.textPrimary, colorProgress)
 
             when (kind) {
                 0 -> {
@@ -1240,7 +1244,6 @@ class OverlayMenu(
         }
     }
 
-    /** Badge LOCKED dengan huruf tegas + tetesan darah kental + pulse horor. */
     private inner class LockedBloodBadge(ctx: Context) : View(ctx) {
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = bloodEmber
@@ -1249,19 +1252,9 @@ class OverlayMenu(
             letterSpacing = 0.08f
             textAlign = Paint.Align.CENTER
         }
-        private val dripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = freshBlood
-            style = Paint.Style.FILL
-        }
-        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = deepBlood
-            style = Paint.Style.STROKE
-            strokeWidth = dp(1.2f).toFloat()
-        }
-        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1A0104")
-            style = Paint.Style.FILL
-        }
+        private val dripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = freshBlood; style = Paint.Style.FILL }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = deepBlood; style = Paint.Style.STROKE; strokeWidth = dp(1.2f).toFloat() }
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = theme.panelSecondary; style = Paint.Style.FILL }
 
         private var pulseAnimator: ValueAnimator? = null
         private var pulseAlpha = 1f
@@ -1309,7 +1302,6 @@ class OverlayMenu(
             val baseY = boxBottom / 2f - (fm.ascent + fm.descent) / 2f
             canvas.drawText("LOCKED", w / 2f, baseY, textPaint)
 
-            // Tetesan darah kental di bawah badge
             val dripXs = floatArrayOf(w * 0.20f, w * 0.48f, w * 0.78f)
             val dripLens = floatArrayOf(dp(5.5f).toFloat(), dp(7.5f).toFloat(), dp(4.5f).toFloat())
             for (i in dripXs.indices) {
@@ -1323,19 +1315,13 @@ class OverlayMenu(
     }
 
     private inner class CrownView(ctx: Context) : View(ctx) {
-        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = freshBlood
-            style = Paint.Style.FILL
-        }
+        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = freshBlood; style = Paint.Style.FILL }
         private val path = Path()
 
-        init {
-            setLayerType(LAYER_TYPE_SOFTWARE, null)
-        }
+        init { setLayerType(LAYER_TYPE_SOFTWARE, null) }
 
         override fun onDraw(canvas: Canvas) {
-            val side = min(width - paddingLeft - paddingRight, height - paddingTop - paddingBottom)
-                .toFloat()
+            val side = min(width - paddingLeft - paddingRight, height - paddingTop - paddingBottom).toFloat()
             if (side <= 0f) return
             val ox = paddingLeft + (width - paddingLeft - paddingRight - side) / 2f
             val oy = paddingTop + (height - paddingTop - paddingBottom - side) / 2f
