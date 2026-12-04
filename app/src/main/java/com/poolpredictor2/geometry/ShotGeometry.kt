@@ -21,7 +21,17 @@ object ShotGeometry {
      */
     private const val POCKET_CORNER_AREA_RADII = 3.2f
     private const val POCKET_SIDE_AREA_RADII = 2.4f
-    private const val MAX_RAIL_BOUNCES = 5
+
+    /**
+     * Garis 2 memantul di HIDUNG CUSHION, bukan di tepi kotak ROI. Kotak ROI (TableBounds, tidak diubah)
+     * mencakup pita cushion: terukur 14-15 px dari tepi ROI ke hidung cushion di keempat sisi (1,3R).
+     * Jadi batas pantul pusat bola = tepi ROI digeser (R + 1,3R). Dengan batas lama (hanya R), garis
+     * memantul di tengah pita cushion sehingga tampak menembus cushion.
+     */
+    private const val CUSHION_THICKNESS_RADII = 1.3f
+
+    /** Jumlah pantulan cushion yang dihitung. Setelah pantulan ini: poket -> berhenti di poket; cushion lagi -> berhenti. */
+    private const val MAX_RAIL_BOUNCES = 1
     private const val EPSILON = 0.05f
     private const val MIN_OVERRIDE_COS = 0.819f   // cos(35 derajat)
 
@@ -170,7 +180,7 @@ object ShotGeometry {
                     val normal = event.normal ?: Vec2(0f, 0f)
                     val reflected = (direction - normal * (2f * direction.dot(normal))).normalized()
                     railBounces++
-                    if (railBounces >= MAX_RAIL_BOUNCES || reflected.length() < 1e-5f) {
+                    if (railBounces > MAX_RAIL_BOUNCES || reflected.length() < 1e-5f) {
                         status = TargetPathStatus.MAX_BOUNCES_REACHED
                         finished = true
                     } else {
@@ -247,9 +257,33 @@ object ShotGeometry {
                 (nearest == null || candidate.distance < nearest!!.distance)) nearest = candidate
         }
 
+        // ---- Poket dulu, baru cushion ----
         // Pocket capture: disapu sepanjang jalur. Begitu jalur menyentuh AREA POKET (lihat konstanta di atas)
         // sebelum bantalan / bola lain, bola dianggap masuk dan jalur berhenti (tidak memantul lagi).
+        // Urutan poket vs cushion diputuskan dengan batas rail lama (tepi ROI digeser R): itu aturan yang sudah
+        // dites di game. Kalau bukan poket, garis TIDAK dipaksa ke poket: ia memantul di hidung cushion.
+        var legacyT = Float.MAX_VALUE
+        val lMinX = bounds.left + radius
+        val lMaxX = bounds.right - radius
+        val lMinY = bounds.top + radius
+        val lMaxY = bounds.bottom - radius
+        if (direction.x < -1e-6f) {
+            val t = (lMinX - origin.x) / direction.x
+            if (t > EPSILON && t < legacyT) legacyT = t
+        } else if (direction.x > 1e-6f) {
+            val t = (lMaxX - origin.x) / direction.x
+            if (t > EPSILON && t < legacyT) legacyT = t
+        }
+        if (direction.y < -1e-6f) {
+            val t = (lMinY - origin.y) / direction.y
+            if (t > EPSILON && t < legacyT) legacyT = t
+        } else if (direction.y > 1e-6f) {
+            val t = (lMaxY - origin.y) / direction.y
+            if (t > EPSILON && t < legacyT) legacyT = t
+        }
+
         val centerX = (bounds.left + bounds.right) / 2f
+        var pocketEvent: Event? = null
         for (pocket in pockets) {
             val toPocket = pocket - origin
             val projection = toPocket.dot(direction)
@@ -261,29 +295,50 @@ object ShotGeometry {
             val entryOffset = sqrt(max(0f, pocketArea * pocketArea - perpendicular * perpendicular))
             // Kalau bola sudah berada di dalam area poket (entry <= 0), langsung masuk (jarak sangat kecil).
             val entryDistance = max(projection - entryOffset, EPSILON * 2f)
-            // Simpan pusat pocket sebagai endpoint, tetapi jarak event adalah saat masuk area poket.
-            consider(Event(entryDistance, EventType.POCKET, pocket))
+            // Poket baru menang atas cushion kalau area poket tersentuh sebelum rail (aturan lama).
+            if (entryDistance > legacyT) continue
+            val current = pocketEvent
+            if (current == null || entryDistance < current.distance) {
+                // Simpan pusat pocket sebagai endpoint, tetapi jarak event adalah saat masuk area poket.
+                pocketEvent = Event(entryDistance, EventType.POCKET, pocket)
+            }
         }
 
-        // Rail berada pada batas pusat bola (bounds inset radius). Pocket event di atas menang lebih dulu
-        // kalau jalur menyentuh area poket sebelum sampai ke bantalan.
-        val minX = bounds.left + radius
-        val maxX = bounds.right - radius
-        val minY = bounds.top + radius
-        val maxY = bounds.bottom - radius
-        if (direction.x < -1e-6f) {
-            val t = (minX - origin.x) / direction.x
-            if (t > EPSILON) consider(Event(t, EventType.RAIL, origin + direction * t, Vec2(1f, 0f)))
-        } else if (direction.x > 1e-6f) {
-            val t = (maxX - origin.x) / direction.x
-            if (t > EPSILON) consider(Event(t, EventType.RAIL, origin + direction * t, Vec2(-1f, 0f)))
-        }
-        if (direction.y < -1e-6f) {
-            val t = (minY - origin.y) / direction.y
-            if (t > EPSILON) consider(Event(t, EventType.RAIL, origin + direction * t, Vec2(0f, 1f)))
-        } else if (direction.y > 1e-6f) {
-            val t = (maxY - origin.y) / direction.y
-            if (t > EPSILON) consider(Event(t, EventType.RAIL, origin + direction * t, Vec2(0f, -1f)))
+        if (pocketEvent != null) {
+            consider(pocketEvent)
+        } else {
+            // Cushion: pantul di HIDUNG cushion (tepi ROI digeser R + tebal cushion), bukan di tepi ROI.
+            val noseInset = radius * (1f + CUSHION_THICKNESS_RADII)
+            val minX = bounds.left + noseInset
+            val maxX = bounds.right - noseInset
+            val minY = bounds.top + noseInset
+            val maxY = bounds.bottom - noseInset
+            // Pusat bola sudah di luar hidung cushion (mis. bola menempel cushion dan posisinya meleset
+            // beberapa px) dan arahnya keluar: pantul langsung, jangan digambar menembus cushion.
+            if (origin.x < minX && direction.x < -1e-6f) {
+                consider(Event(EPSILON * 1.2f, EventType.RAIL, origin, Vec2(1f, 0f)))
+            } else if (origin.x > maxX && direction.x > 1e-6f) {
+                consider(Event(EPSILON * 1.2f, EventType.RAIL, origin, Vec2(-1f, 0f)))
+            }
+            if (origin.y < minY && direction.y < -1e-6f) {
+                consider(Event(EPSILON * 1.2f, EventType.RAIL, origin, Vec2(0f, 1f)))
+            } else if (origin.y > maxY && direction.y > 1e-6f) {
+                consider(Event(EPSILON * 1.2f, EventType.RAIL, origin, Vec2(0f, -1f)))
+            }
+            if (direction.x < -1e-6f) {
+                val t = (minX - origin.x) / direction.x
+                if (t > EPSILON) consider(Event(t, EventType.RAIL, origin + direction * t, Vec2(1f, 0f)))
+            } else if (direction.x > 1e-6f) {
+                val t = (maxX - origin.x) / direction.x
+                if (t > EPSILON) consider(Event(t, EventType.RAIL, origin + direction * t, Vec2(-1f, 0f)))
+            }
+            if (direction.y < -1e-6f) {
+                val t = (minY - origin.y) / direction.y
+                if (t > EPSILON) consider(Event(t, EventType.RAIL, origin + direction * t, Vec2(0f, 1f)))
+            } else if (direction.y > 1e-6f) {
+                val t = (maxY - origin.y) / direction.y
+                if (t > EPSILON) consider(Event(t, EventType.RAIL, origin + direction * t, Vec2(0f, -1f)))
+            }
         }
 
         // Tumbukan bola: ray-circle dengan radius gabungan 2R.
