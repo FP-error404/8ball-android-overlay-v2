@@ -19,8 +19,15 @@ object ShotGeometry {
      * Pusat bola di bantalan hanya bisa sampai batas inset, jadi area harus cukup besar supaya tersentuh
      * sebelum bantalan (di pojok, titik inset berjarak sekitar 1,4R dan titik pantul bisa sampai sekitar 2,8R).
      */
-    private const val POCKET_CORNER_AREA_RADII = 3.2f
-    private const val POCKET_SIDE_AREA_RADII = 2.4f
+    private const val POCKET_CORNER_AREA_RADII = 3.7f   // sekitar 40 px (magnet poket pojok)
+    private const val POCKET_SIDE_AREA_RADII = 3.0f     // sekitar 32 px (magnet poket samping)
+
+    /**
+     * POCKET SNAPPING dengan histeresis. Poket yang barusan "menarik" garis (snapHoldPocket) dilepas
+     * hanya kalau jalur menjauh lebih dari area x faktor ini. Tanpa ini, jalur yang pas di batas area
+     * bolak-balik antara "masuk poket" dan "mantul keluar" tiap frame (ujung garis loncat jauh).
+     */
+    private const val POCKET_RELEASE_FACTOR = 1.35f
 
     /**
      * Garis 2 memantul di HIDUNG CUSHION, bukan di tepi kotak ROI. Kotak ROI (TableBounds, tidak diubah)
@@ -71,7 +78,9 @@ object ShotGeometry {
         val targetBallNumber: Int?,
         val targetLine: List<LineSegment>,
         val targetPathStatus: TargetPathStatus?,
-        val targetEndpoint: Vec2?
+        val targetEndpoint: Vec2?,
+        // Poket yang menarik (snap) ujung Garis 2; null kalau tidak ada. Kirim balik lewat snapHoldPocket frame berikutnya.
+        val snappedPocket: Vec2? = null
     )
 
     private enum class EventType { POCKET, RAIL, BALL }
@@ -89,7 +98,9 @@ object ShotGeometry {
         // terbaca. Dipakai hanya kalau bola target hasil hitungan sama dengan bola itu; kalau tidak
         // (atau null) arah tetap dari hitungan ghost ball. Ghost 2R TIDAK berubah.
         targetDirOverride: Vec2? = null,
-        targetDirOverrideAt: Vec2? = null
+        targetDirOverrideAt: Vec2? = null,
+        // Poket yang menarik garis di frame sebelumnya (histeresis magnet poket); null = tidak ada.
+        snapHoldPocket: Vec2? = null
     ): ShotPredictionResult {
         val clampedPower = cuePower.coerceIn(0.05f, 1.0f)
         val aimDir = Vec2(cos(aimAngleRad), sin(aimAngleRad)).normalized()
@@ -148,11 +159,12 @@ object ShotGeometry {
         var railBounces = 0
         var status: TargetPathStatus = TargetPathStatus.PATH_LIMIT_REACHED
         var finished = false
+        var snappedPocket: Vec2? = null
 
         while (!finished && distanceRemaining > EPSILON) {
             val event = findNearestEvent(
                 position, direction, objectBalls, target.number, pockets,
-                tableBounds, ballRadius
+                tableBounds, ballRadius, snapHoldPocket
             )
 
             if (event == null || event.distance > distanceRemaining) {
@@ -173,6 +185,7 @@ object ShotGeometry {
                 EventType.POCKET -> {
                     // Marker sengaja berada di pusat pocket, bukan di titik masuk capture radius.
                     position = event.point
+                    snappedPocket = event.point
                     status = TargetPathStatus.VALID_POCKET
                     finished = true
                 }
@@ -217,7 +230,8 @@ object ShotGeometry {
             targetBallNumber = target.number,
             targetLine = targetSegments,
             targetPathStatus = status,
-            targetEndpoint = position
+            targetEndpoint = position,
+            snappedPocket = snappedPocket
         )
     }
 
@@ -249,7 +263,8 @@ object ShotGeometry {
         movingBallNumber: Int,
         pockets: List<Vec2>,
         bounds: TableBounds,
-        radius: Float
+        radius: Float,
+        holdPocket: Vec2? = null
     ): Event? {
         var nearest: Event? = null
         fun consider(candidate: Event?) {
@@ -289,7 +304,10 @@ object ShotGeometry {
             val projection = toPocket.dot(direction)
             if (projection <= 0f) continue
             val isSide = abs(pocket.x - centerX) < radius * 3f
-            val pocketArea = (if (isSide) POCKET_SIDE_AREA_RADII else POCKET_CORNER_AREA_RADII) * radius
+            val baseArea = (if (isSide) POCKET_SIDE_AREA_RADII else POCKET_CORNER_AREA_RADII) * radius
+            // Histeresis: poket yang frame lalu menarik garis dilepas lebih sulit.
+            val held = holdPocket != null && (pocket - holdPocket).length() < radius * 0.5f
+            val pocketArea = if (held) baseArea * POCKET_RELEASE_FACTOR else baseArea
             val perpendicular = abs(direction.x * toPocket.y - direction.y * toPocket.x)
             if (perpendicular > pocketArea) continue
             val entryOffset = sqrt(max(0f, pocketArea * pocketArea - perpendicular * perpendicular))
