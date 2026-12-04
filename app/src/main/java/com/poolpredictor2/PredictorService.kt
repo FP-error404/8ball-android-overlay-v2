@@ -42,6 +42,7 @@ import com.poolpredictor2.ui.MenuStatus
 import com.poolpredictor2.ui.OverlayMenu
 import com.poolpredictor2.ui.OverlaySettings
 import com.poolpredictor2.vision.AimRefiner
+import com.poolpredictor2.vision.AimSmoother
 import com.poolpredictor2.vision.CueBallDetector
 import com.poolpredictor2.vision.CueBallState
 import com.poolpredictor2.vision.StickDetector
@@ -194,6 +195,8 @@ class PredictorService : Service() {
     // garis game terbuka lagi, sudut loncat balik, tertutup lagi, dst (overlay "gerak-gerak"). Selama sudut
     // stik masih searah (< aimStickOnlyIgnoreDeg) dan bola putih tidak pindah, sudut garis terakhir dipertahankan.
     private var lastLineAngle = Float.NaN
+    // Perataan sudut bidik: rata-rata 5 frame terakhir + deadzone 0,5 derajat (hanya thread capture)
+    private val aimSmoother = AimSmoother(windowSize = 5, deadzoneDeg = 0.5f, snapJumpDeg = 3.0f)
     private var lockCueX = Float.NaN
     private var lockCueY = Float.NaN
     private val aimLockCueMovePx = 4f
@@ -1220,6 +1223,7 @@ class PredictorService : Service() {
                 kotlin.math.hypot(cueX - lockCueX, cueY - lockCueY) > aimLockCueMovePx
             ) {
                 lastLineAngle = Float.NaN
+                aimSmoother.reset()
             }
             if (fromLine) {
                 lastLineAngle = measured
@@ -1232,7 +1236,7 @@ class PredictorService : Service() {
                 while (d < -180f) d += 360f
                 kotlin.math.abs(d)
             }
-            val angle: Float = if (prev == null) {
+            val rawAngle: Float = if (prev == null) {
                 measured
             } else {
                 var delta = measured - prev.aimAngleDeg
@@ -1259,6 +1263,9 @@ class PredictorService : Service() {
                     else -> measured
                 }
             }
+            // Perhalus: rata-rata beberapa frame terakhir + deadzone, supaya getaran kecil tidak
+            // dikalikan panjang garis pantul.
+            val angle = aimSmoother.push(rawAngle)
             detectedAim = StickState(angle, stick.votes)
             overlayDirty = true
             mainHandler.post { refreshStatus() }
@@ -1266,6 +1273,7 @@ class PredictorService : Service() {
             stickMissCount++
             if (stickMissCount >= Config.STICK_MISS_LIMIT && detectedAim != null) {
                 lastLineAngle = Float.NaN
+                aimSmoother.reset()
                 detectedAim = null
                 overlayDirty = true
                 mainHandler.post { refreshStatus() }
@@ -1396,6 +1404,10 @@ class PredictorService : Service() {
     private inner class TrajectoryOverlayView(context: Context) : FrameLayout(context) {
 
         private val locOnScreen = IntArray(2)
+
+        // Magnet poket (histeresis): poket yang menarik ujung Garis 2 di frame terakhir + bola targetnya.
+        private var lastSnappedPocket: ShotGeometry.Vec2? = null
+        private var lastSnappedTarget: Int? = null
 
         private val cueMarkerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -1664,7 +1676,12 @@ class PredictorService : Service() {
                 )
             }
             val angleRad = (effectiveAngleDeg * PI / 180.0).toFloat()
-            val prediction = ShotGeometry.calculateShot(
+            val stubDirNow = stubDirForDraw()
+            val stubAtNow = ShotGeometry.Vec2(
+                stubBallNormX * rw - locOnScreen[0],
+                stubBallNormY * rh - locOnScreen[1]
+            )
+            fun predict(hold: ShotGeometry.Vec2?) = ShotGeometry.calculateShot(
                 cueBall = liveCueBall,
                 objectBalls = liveObjectBalls,
                 pockets = pockets,
@@ -1672,12 +1689,18 @@ class PredictorService : Service() {
                 ballRadius = ballRadius,
                 aimAngleRad = angleRad,
                 cuePower = currentPower,
-                targetDirOverride = stubDirForDraw(),
-                targetDirOverrideAt = ShotGeometry.Vec2(
-                    stubBallNormX * rw - locOnScreen[0],
-                    stubBallNormY * rh - locOnScreen[1]
-                )
+                targetDirOverride = stubDirNow,
+                targetDirOverrideAt = stubAtNow,
+                snapHoldPocket = hold
             )
+            // Magnet poket dengan histeresis: poket yang frame lalu menarik garis dilepas lebih sulit.
+            // Ganti bola target = lepas kunci.
+            var prediction = predict(lastSnappedPocket)
+            if (lastSnappedPocket != null && prediction.targetBallNumber != lastSnappedTarget) {
+                prediction = predict(null)
+            }
+            lastSnappedPocket = prediction.snappedPocket
+            lastSnappedTarget = prediction.targetBallNumber
 
             // Pastikan kalau power kecil (maxEnergyDistance <= closestHitDist), tetap tampil garis pendek
             val maxEnergyDistance = tableBounds.diagonal * 1.35f *
