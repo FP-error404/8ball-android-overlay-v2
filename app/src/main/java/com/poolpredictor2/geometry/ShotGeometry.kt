@@ -19,15 +19,15 @@ object ShotGeometry {
      * Pusat bola di bantalan hanya bisa sampai batas inset, jadi area harus cukup besar supaya tersentuh
      * sebelum bantalan (di pojok, titik inset berjarak sekitar 1,4R dan titik pantul bisa sampai sekitar 2,8R).
      */
-    private const val POCKET_CORNER_AREA_RADII = 3.7f   // sekitar 40 px (magnet poket pojok)
-    private const val POCKET_SIDE_AREA_RADII = 3.0f     // sekitar 32 px (magnet poket samping)
+    private const val POCKET_CORNER_AREA_RADII = 3.2f   // sekitar 35 px (nilai yang sudah dites di game)
+    private const val POCKET_SIDE_AREA_RADII = 2.4f     // sekitar 26 px
 
     /**
      * POCKET SNAPPING dengan histeresis. Poket yang barusan "menarik" garis (snapHoldPocket) dilepas
      * hanya kalau jalur menjauh lebih dari area x faktor ini. Tanpa ini, jalur yang pas di batas area
      * bolak-balik antara "masuk poket" dan "mantul keluar" tiap frame (ujung garis loncat jauh).
      */
-    private const val POCKET_RELEASE_FACTOR = 1.35f
+    private const val POCKET_RELEASE_FACTOR = 1.15f
 
     /**
      * Garis 2 memantul di HIDUNG CUSHION, bukan di tepi kotak ROI. Kotak ROI (TableBounds, tidak diubah)
@@ -36,6 +36,20 @@ object ShotGeometry {
      * memantul di tengah pita cushion sehingga tampak menembus cushion.
      */
     private const val CUSHION_THICKNESS_RADII = 1.3f
+
+    /**
+     * Batas panjang total Garis 2 (kali diagonal meja). Dulu 1 diagonal, sehingga pada pukulan pantul jauh
+     * garis kehabisan panjang di tengah meja (tidak sampai) dan titik ujungnya ikut bergeser tiap kali
+     * posisi bola bergetar. Dengan batas ini garis selalu berakhir di kejadian nyata (poket, cushion, bola),
+     * jadi ujungnya ditentukan geometri, bukan sisa panjang.
+     */
+    private const val TARGET_PATH_MAX_DIAGONALS = 2.5f
+
+    /**
+     * Bola "objek" yang pusatnya lebih dekat dari ini (kali radius) ke bola putih mustahil bola asli
+     * (dua bola minimal 2R). Itu bola putih sendiri yang kadang ikut terdeteksi sebagai bola target.
+     */
+    private const val CUE_PHANTOM_RADII = 1.5f
 
     /** Jumlah pantulan cushion yang dihitung. Setelah pantulan ini: poket -> berhenti di poket; cushion lagi -> berhenti. */
     private const val MAX_RAIL_BOUNCES = 1
@@ -102,6 +116,11 @@ object ShotGeometry {
         // Poket yang menarik garis di frame sebelumnya (histeresis magnet poket); null = tidak ada.
         snapHoldPocket: Vec2? = null
     ): ShotPredictionResult {
+        // Buang bola hantu di posisi bola putih (bola putih ikut terdeteksi sebagai bola target) supaya
+        // garis pantul tidak menabrak/membelok di bola putih.
+        val balls = objectBalls.filter {
+            (it.position - cueBall.position).length() >= ballRadius * CUE_PHANTOM_RADII
+        }
         val clampedPower = cuePower.coerceIn(0.05f, 1.0f)
         val aimDir = Vec2(cos(aimAngleRad), sin(aimAngleRad)).normalized()
         // Pertahankan model jarak cue yang sudah ada; batas simulasi Garis 2 memakai diagonal meja.
@@ -111,7 +130,7 @@ object ShotGeometry {
 
         var closestHitDist = Float.MAX_VALUE
         var hitTargetBall: BallState? = null
-        for (ball in objectBalls) {
+        for (ball in balls) {
             if (ball.isPocketed || ball.number == 0) continue
             val toBall = ball.position - cueBall.position
             val projection = toBall.dot(aimDir)
@@ -155,7 +174,7 @@ object ShotGeometry {
         val targetSegments = mutableListOf<LineSegment>()
         var position = target.position
         var direction = initialDirection
-        var distanceRemaining = tableBounds.diagonal.coerceAtLeast(0f)
+        var distanceRemaining = (tableBounds.diagonal * TARGET_PATH_MAX_DIAGONALS).coerceAtLeast(0f)
         var railBounces = 0
         var status: TargetPathStatus = TargetPathStatus.PATH_LIMIT_REACHED
         var finished = false
@@ -163,7 +182,7 @@ object ShotGeometry {
 
         while (!finished && distanceRemaining > EPSILON) {
             val event = findNearestEvent(
-                position, direction, objectBalls, target.number, pockets,
+                position, direction, balls, target.number, pockets,
                 tableBounds, ballRadius, snapHoldPocket
             )
 
