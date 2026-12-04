@@ -172,6 +172,15 @@ object TargetBallDetector {
     private const val OUTER_INNER_RADIUS = 0.50f         // cincin luar untuk uji putih: 0,5R..0,95R
     private const val COLOR_MIN_FRACTION = 0.15f         // bukti warna minimum (anti glare)
     private const val BLACK_BODY_MIN = 0.50f
+
+    // Bola 8: badan hitam dengan lingkaran nomor putih besar. Terukur di frame bersih: hitam 43-46%, putih
+    // 37-39%, berwarna 0%. Hitam hanya sedikit di bawah BLACK_BODY_MIN, jadi bola 8 lolos atau tidak
+    // tergantung selisih 1 px posisi pusat (dan sering jatuh ke "look-warna 0%"). Aturan tambahan: hitam
+    // cukup + putih cukup + nyaris tanpa warna lain = bola 8. Bayangan / lubang poket tidak punya putih,
+    // jadi tidak ikut lolos, dan cek kontras bayangan tidak perlu untuk bola 8.
+    private const val EIGHT_BLACK_MIN = 0.30f
+    private const val EIGHT_WHITE_MIN = 0.20f
+    private const val EIGHT_COLORED_MAX = 0.10f
     private const val SOLID_WHITE_MAX = 0.20f
     private const val STRIPE_WHITE_MIN = 0.35f
     private const val UNKNOWN_FRACTION_MAX = 0.22f       // terlalu banyak piksel tak terklasifikasi (tertutup garis/stik)
@@ -931,7 +940,12 @@ object TargetBallDetector {
         var colorCls = -1
         var colorRelaxed = false
         val colorMin = if (relaxColor) AIM_COLOR_MIN_FRACTION else COLOR_MIN_FRACTION
-        if (counts[C_BLACK] / bodyF >= BLACK_BODY_MIN) {
+        val blackF = counts[C_BLACK] / bodyF
+        val whiteF = counts[C_WHITE] / bodyF
+        var coloredF = 0f
+        for (c in C_RED..C_MAROON) coloredF += counts[c] / bodyF
+        val eightBall = blackF >= EIGHT_BLACK_MIN && whiteF >= EIGHT_WHITE_MIN && coloredF < EIGHT_COLORED_MAX
+        if (blackF >= BLACK_BODY_MIN || eightBall) {
             colorCls = C_BLACK
         } else {
             var bestCount = 0
@@ -963,7 +977,8 @@ object TargetBallDetector {
         }
 
         // Bayangan / area gelap: bola hitam harus punya tepi yang jelas terhadap kain di sekitarnya.
-        if (colorCls == C_BLACK) {
+        // Bola 8 (ada putih besar) dilewati: bayangan tidak punya putih.
+        if (colorCls == C_BLACK && !eightBall) {
             if (ringTotal < 10) {
                 if (dl != null) dl.add("look-hitam-ring", "TOLAK look-hitam-ring ctr=($ix,$iy) ring=$ringTotal min=10", ix.toFloat(), iy.toFloat(), "hitam-ring $ringTotal")
                 return null
