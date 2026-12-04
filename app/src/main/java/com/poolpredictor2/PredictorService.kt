@@ -189,6 +189,10 @@ class PredictorService : Service() {
     private val aimDeadbandStickDeg = 1.6f         // selisih sudut (hanya stik, kurang akurat) di bawah ini = diam
     private val aimStickOnlyIgnoreDeg = 3.0f       // hanya-stik diabaikan kalau garis putih baru terbaca
     private val aimLineHoldMs = 1500L
+    // Stik gagal terbaca beberapa frame berturut-turut (sering sebentar saja, sudut kembali sama) jangan
+    // langsung membuang sudut bidik, karena overlay jadi kedip. Sudut terakhir ditahan selama ini (waktu HP).
+    private val stickHoldMs = 1000L
+    private var lastStickOkMs = 0L                 // kapan stik/garis terakhir terbaca (thread capture)
 
     // Kunci sudut garis putih game. Begitu garis overlay pas dengan garis game, overlay menutupi garis putih
     // itu sehingga AimRefiner tidak bisa membacanya; tanpa kunci, sudut pindah ke sudut stik (kurang akurat),
@@ -1215,6 +1219,7 @@ class PredictorService : Service() {
         if (stick != null) {
             stickMissCount = 0
             val now = SystemClock.uptimeMillis()
+            lastStickOkMs = now
             if (fromLine) lastLineMs = now
             val prev = detectedAim
             val measured = stick.aimAngleDeg
@@ -1271,7 +1276,8 @@ class PredictorService : Service() {
             mainHandler.post { refreshStatus() }
         } else {
             stickMissCount++
-            if (stickMissCount >= Config.STICK_MISS_LIMIT && detectedAim != null) {
+            val heldLongEnough = SystemClock.uptimeMillis() - lastStickOkMs > stickHoldMs
+            if (stickMissCount >= Config.STICK_MISS_LIMIT && heldLongEnough && detectedAim != null) {
                 lastLineAngle = Float.NaN
                 aimSmoother.reset()
                 detectedAim = null
