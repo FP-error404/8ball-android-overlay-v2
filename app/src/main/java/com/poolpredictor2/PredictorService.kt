@@ -99,11 +99,8 @@ class PredictorService : Service() {
     private val autoPlayShotDispatched = AtomicBoolean(false)
 
     // Bar power 8 Ball Pool = strip vertikal di sisi kiri layar (landscape); power diatur dengan menarik
-    // stik di bar itu ke bawah lalu melepasnya. Nilai = pecahan ukuran layar penuh (diukur dari
-    // screenshot 2400x1080; sesuaikan kalau HP/rasio layarnya beda).
-    private val autoPlayBarX = 0.080f        // tengah bar
-    private val autoPlayBarStartY = 0.38f    // pegangan stik di bagian atas bar
-    private val autoPlayBarFullY = 0.82f     // titik tarik untuk power 100% (ujung bawah bar)
+    // stik di bar itu ke bawah lalu melepasnya. Posisi bar (OverlaySettings.powerBarX / StartY / FullY)
+    // dalam pecahan ukuran layar penuh, bisa disetel lewat menu tab Power & Spin.
     private val autoPlayPullMs = 600L        // lama tarikan dari atas ke titik power
     private val autoPlayAimStableDeg = 0.6f  // sudut dianggap diam kalau bergeser kurang dari ini
     private val autoPlayAimStableMs = 400L   // sudut harus diam selama ini sebelum menembak
@@ -117,6 +114,11 @@ class PredictorService : Service() {
     @Volatile private var autoPlayTargetFreshAtMs = 0L
     @Volatile private var autoPlayAimFreshAtMs = 0L
     @Volatile private var autoPlayGeometryFreshAtMs = 0L
+
+    // Debug Auto Play: alasan terakhir tembakan tertahan (tampil di layar dan Logcat tag "AutoPlay").
+    @Volatile private var autoPlayStatus = "-"
+    private var autoPlayLastLogKey = ""
+    private var autoPlayLastLogMs = 0L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isRunning = false
@@ -613,7 +615,11 @@ class PredictorService : Service() {
                     }
                     handleCue(cue)
                     // Hanya hasil deteksi/tracking aktual; posisi yang sekadar di-hold tidak boleh menembak.
-                    if (cueFresh && cue != null) maybeExecuteAutoPlay(cue)
+                    if (cueFresh && cue != null) {
+                        maybeExecuteAutoPlay(cue)
+                    } else if (isAutoPlayEnabled && !autoPlayShotDispatched.get()) {
+                        apReport("bola putih tidak terbaca pada frame ini")
+                    }
                     cueNs = SystemClock.elapsedRealtimeNanos() - cStart
 
                     if (cue != null) {
@@ -708,7 +714,8 @@ class PredictorService : Service() {
                                 val geometryNow = SystemClock.uptimeMillis()
                                 val predictsPocket = pred.targetBallNumber != null &&
                                     pred.targetLine.isNotEmpty() &&
-                                    pred.targetPathStatus == ShotGeometry.TargetPathStatus.VALID_POCKET
+                                    (!OverlaySettings.autoPlayPocketOnly ||
+                                        pred.targetPathStatus == ShotGeometry.TargetPathStatus.VALID_POCKET)
                                 autoPlayGeometryFreshAtMs = geometryNow
                                 geomValidSinceMs = if (predictsPocket) {
                                     if (geomValidSinceMs == 0L) geometryNow else geomValidSinceMs
@@ -1475,7 +1482,8 @@ class PredictorService : Service() {
                     windowManager = windowManager,
                     layoutType = getOverlayLayoutType(),
                     onPlayPause = { playing -> setAutoPlayEnabled(playing) },
-                    onStop = { stopAutoPlayAndRestoreMenu() }
+                    onStop = { stopAutoPlayAndRestoreMenu() },
+                    onTest = { runAutoPlayTest() }
                 ).also { it.show() }
             }
         } else {
@@ -1500,52 +1508,148 @@ class PredictorService : Service() {
         return kotlin.math.abs(d)
     }
 
+    /** Catat alasan Auto Play tertahan: tampil di layar dan di Logcat (tag "AutoPlay"), tanpa spam. */
+    private fun apReport(key: String, detail: String = "") {
+        autoPlayStatus = if (detail.isEmpty()) key else "$key ($detail)"
+        val now = SystemClock.uptimeMillis()
+        if (key != autoPlayLastLogKey || now - autoPlayLastLogMs > 1500L) {
+            autoPlayLastLogKey = key
+            autoPlayLastLogMs = now
+            Log.i(TAG_AP, "tertahan: $autoPlayStatus")
+        }
+    }
+
     /**
      * Tembak dengan menarik stik di bar power (kiri layar) ke bawah sesuai Cue Power, lalu lepas.
-     * Hanya menembak kalau: bola putih fresh (dijamin pemanggil), sudut bidik terbaca dan diam,
-     * ShotGeometry memprediksi bola target kena, tidak ada gesture lain yang berjalan.
+     * Hanya menembak kalau: layanan aksesibilitas hidup, tidak ada gesture lain, bola putih/target/sudut/
+     * geometri semuanya segar, sudut diam, dan prediksi ShotGeometry valid. Setiap penolakan dicatat
+     * lewat apReport() supaya kelihatan berhenti di pengecekan yang mana.
      */
     private fun maybeExecuteAutoPlay(cue: CueBallState) {
-        if (!isAutoPlayEnabled || autoPlayShotDispatched.get()) return
-        if (!GestureExecutor.isConnected() || GestureExecutor.isBusy()) return
-        val aim = detectedAim?.aimAngleDeg ?: return
-        if (!aim.isFinite()) return
+        if (!isAutoPlayEnabled) return
+        if (autoPlayShotDispatched.get()) {
+            apReport("sudah menembak (Pause lalu Play untuk menembak lagi)")
+            return
+        }
+        if (!GestureExecutor.isConnected()) {
+            apReport("SERVICE AKSESIBILITAS MATI", "aktifkan di Pengaturan > Aksesibilitas")
+            return
+        }
+        if (GestureExecutor.isBusy()) {
+            apReport("gesture lain masih berjalan")
+            return
+        }
+        val aim = detectedAim?.aimAngleDeg
+        if (aim == null || !aim.isFinite()) {
+            apReport("sudut bidik belum terbaca")
+            return
+        }
         val screenW = realW
         val screenH = realH
-        if (screenW <= 0 || screenH <= 0) return
-        if (cue.x !in 0f..1f || cue.y !in 0f..1f) return
+        if (screenW <= 0 || screenH <= 0) {
+            apReport("ukuran layar belum diketahui")
+            return
+        }
+        // Koordinat bar power untuk layar landscape; di portrait jangan menembak.
+        if (screenW <= screenH) {
+            apReport("layar bukan landscape")
+            return
+        }
+        if (cue.x !in 0f..1f || cue.y !in 0f..1f) {
+            apReport("posisi bola putih di luar layar")
+            return
+        }
 
         val now = SystemClock.uptimeMillis()
         // Semua sumber wajib berasal dari hasil aktual yang masih segar (bukan posisi/sudut hold).
-        if (now - autoPlayCueFreshAtMs > AUTO_PLAY_CUE_MAX_AGE_MS) return
-        if (now - autoPlayTargetFreshAtMs > AUTO_PLAY_TARGET_MAX_AGE_MS) return
-        if (now - autoPlayAimFreshAtMs > AUTO_PLAY_AIM_MAX_AGE_MS) return
-        if (now - autoPlayGeometryFreshAtMs > AUTO_PLAY_GEOMETRY_MAX_AGE_MS) return
+        val cueAge = now - autoPlayCueFreshAtMs
+        if (cueAge > AUTO_PLAY_CUE_MAX_AGE_MS) {
+            apReport("bola putih basi", "${cueAge}ms > ${AUTO_PLAY_CUE_MAX_AGE_MS}ms")
+            return
+        }
+        val targetAge = now - autoPlayTargetFreshAtMs
+        if (targetAge > AUTO_PLAY_TARGET_MAX_AGE_MS) {
+            apReport("bola target basi/tak terbaca", "${targetAge}ms > ${AUTO_PLAY_TARGET_MAX_AGE_MS}ms")
+            return
+        }
+        val aimAge = now - autoPlayAimFreshAtMs
+        if (aimAge > AUTO_PLAY_AIM_MAX_AGE_MS) {
+            apReport("sudut stik basi", "${aimAge}ms > ${AUTO_PLAY_AIM_MAX_AGE_MS}ms")
+            return
+        }
+        val geomAge = now - autoPlayGeometryFreshAtMs
+        if (geomAge > AUTO_PLAY_GEOMETRY_MAX_AGE_MS) {
+            apReport("geometri basi", "${geomAge}ms > ${AUTO_PLAY_GEOMETRY_MAX_AGE_MS}ms; garis: $lastGeomNote")
+            return
+        }
 
         // Sudut harus diam dulu: jangan menembak saat stik masih digeser.
         if (!autoPlayLastAim.isFinite() || angleDeltaDeg(aim, autoPlayLastAim) > autoPlayAimStableDeg) {
             autoPlayLastAim = aim
             autoPlayAimChangedMs = now
+            apReport("sudut masih bergerak")
             return
         }
-        if (now - autoPlayAimChangedMs < autoPlayAimStableMs) return
+        val stableFor = now - autoPlayAimChangedMs
+        if (stableFor < autoPlayAimStableMs) {
+            apReport("menunggu sudut diam", "${stableFor}/${autoPlayAimStableMs}ms")
+            return
+        }
 
-        // Prediksi ShotGeometry harus valid (bola target kena dan jalurnya ada) beberapa saat berturut-turut.
+        // Prediksi ShotGeometry harus valid beberapa saat berturut-turut.
         val validSince = geomValidSinceMs
-        if (validSince == 0L || now - validSince < autoPlayGeomStableMs) return
-        if (now - autoPlayGeometryFreshAtMs > AUTO_PLAY_GEOMETRY_MAX_AGE_MS) return
+        if (validSince == 0L) {
+            val need = if (OverlaySettings.autoPlayPocketOnly) "masuk poket" else "kena bola"
+            apReport("prediksi belum valid ($need)", "garis: $lastGeomNote")
+            return
+        }
+        val geomStable = now - validSince
+        if (geomStable < autoPlayGeomStableMs) {
+            apReport("menunggu geometri stabil", "${geomStable}/${autoPlayGeomStableMs}ms")
+            return
+        }
 
         val power = OverlaySettings.cuePower.coerceIn(0.05f, 1.0f)
-        val barX = screenW * autoPlayBarX
-        val startY = screenH * autoPlayBarStartY
-        val endY = startY + (screenH * autoPlayBarFullY - startY) * power
-        if (barX !in 1f..(screenW - 2).toFloat() || endY !in 1f..(screenH - 2).toFloat()) return
+        val barX = screenW * OverlaySettings.powerBarX
+        val startY = screenH * OverlaySettings.powerBarStartY
+        val fullY = screenH * OverlaySettings.powerBarFullY
+        val endY = startY + (fullY - startY) * power
+        if (barX !in 1f..(screenW - 2).toFloat() ||
+            startY !in 1f..(screenH - 2).toFloat() ||
+            endY !in 1f..(screenH - 2).toFloat() ||
+            kotlin.math.abs(endY - startY) < 4f
+        ) {
+            apReport("koordinat bar power tidak valid", "x=${barX.toInt()} y=${startY.toInt()}->${endY.toInt()}")
+            return
+        }
 
         if (GestureExecutor.swipeFromApp(barX, startY, barX, endY, autoPlayPullMs)) {
             autoPlayShotDispatched.set(true)
             autoPlayLastAim = Float.NaN
+            apReport("SWIPE DIKIRIM", "x=${barX.toInt()} y=${startY.toInt()}->${endY.toInt()} power=${(power * 100).toInt()}%")
             Log.i(Config.TAG_PERF, "AutoPlay pull bar=(${barX.toInt()},${startY.toInt()})->(${barX.toInt()},${endY.toInt()}) power=$power aim=$aim")
+        } else {
+            apReport("swipe DITOLAK sistem", "lihat Logcat tag GestureExecutor")
         }
+    }
+
+    /** Tombol "T" di bubble: swipe kecil di tengah layar untuk memastikan Accessibility Service hidup. */
+    private fun runAutoPlayTest() {
+        val dm = resources.displayMetrics
+        val w = if (realW > 0) realW else dm.widthPixels
+        val h = if (realH > 0) realH else dm.heightPixels
+        val msg = when {
+            !GestureExecutor.isConnected() ->
+                "Test swipe GAGAL: service aksesibilitas belum aktif/terhubung"
+            GestureExecutor.isBusy() ->
+                "Test swipe: gesture lain masih berjalan, coba lagi sebentar"
+            GestureExecutor.swipeFromApp(w * 0.45f, h * 0.5f, w * 0.55f, h * 0.5f, 400L) ->
+                "Test swipe dikirim di tengah layar (cek apakah garis bidik bergeser)"
+            else ->
+                "Test swipe DITOLAK sistem (lihat Logcat tag GestureExecutor)"
+        }
+        Log.i(TAG_AP, msg)
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
     }
 
     private fun setupMenu() {
@@ -1814,6 +1918,8 @@ class PredictorService : Service() {
             if (OverlaySettings.diagnostics) {
                 drawDiagnostics(canvas, tableBounds)
             }
+            if (isAutoPlayEnabled) drawAutoPlayStatus(canvas, tableBounds)
+            if (OverlaySettings.showPowerBarMarkers) drawPowerBarMarkers(canvas, rw.toFloat(), rh.toFloat())
 
             // LIVE: cue marker hanya boleh muncul jika meja dan cue benar-benar terdeteksi.
             val cueState = detectedCue ?: return
@@ -1921,6 +2027,43 @@ class PredictorService : Service() {
             )
         }
 
+        /** Alasan Auto Play tertahan, di atas meja (di luar area deteksi). */
+        private fun drawAutoPlayStatus(canvas: Canvas, tableBounds: ShotGeometry.TableBounds) {
+            val y = tableBounds.top - 14f - if (OverlaySettings.diagnostics) 34f else 0f
+            canvas.drawText("AP: $autoPlayStatus", tableBounds.left + 8f, y, diagTextPaint)
+        }
+
+        private val markerLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+            color = Color.rgb(255, 214, 0)
+        }
+        private val markerFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.rgb(255, 214, 0)
+        }
+        private val markerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 26f
+            setShadowLayer(4f, 1f, 1f, Color.BLACK)
+        }
+
+        /** Penanda titik swipe Auto Play di bar power: 0% (awal), power saat ini, dan 100% (penuh). */
+        private fun drawPowerBarMarkers(canvas: Canvas, rw: Float, rh: Float) {
+            getLocationOnScreen(locOnScreen)
+            val x = rw * OverlaySettings.powerBarX - locOnScreen[0]
+            val y0 = rh * OverlaySettings.powerBarStartY - locOnScreen[1]
+            val y1 = rh * OverlaySettings.powerBarFullY - locOnScreen[1]
+            val yp = y0 + (y1 - y0) * OverlaySettings.cuePower.coerceIn(0.05f, 1.0f)
+            canvas.drawLine(x, y0, x, y1, markerLinePaint)
+            canvas.drawCircle(x, y0, 14f, markerLinePaint)
+            canvas.drawCircle(x, y1, 14f, markerLinePaint)
+            canvas.drawCircle(x, yp, 9f, markerFillPaint)
+            canvas.drawText("awal", x + 24f, y0 + 9f, markerTextPaint)
+            canvas.drawText("100%", x + 24f, y1 + 9f, markerTextPaint)
+            canvas.drawText("${(OverlaySettings.cuePower * 100).toInt()}%", x + 24f, yp + 9f, markerTextPaint)
+        }
+
         private fun drawPrediction(
             canvas: Canvas,
             tableBounds: ShotGeometry.TableBounds,
@@ -2022,10 +2165,13 @@ class PredictorService : Service() {
     companion object {
         private const val COORD_LOG_TAG = "PP2_COORD"
         private const val TARGET_DETECT_INTERVAL_MS = 120L
-        private const val AUTO_PLAY_CUE_MAX_AGE_MS = 220L
-        private const val AUTO_PLAY_TARGET_MAX_AGE_MS = 450L
-        private const val AUTO_PLAY_AIM_MAX_AGE_MS = 300L
-        private const val AUTO_PLAY_GEOMETRY_MAX_AGE_MS = 300L
+        // Umur maksimum data "segar" (ms). Longgar dulu; kalau Logcat/status layar menunjukkan data
+        // masih sering dianggap basi, naikkan lagi, kalau tembakan terlalu cepat atau basi, turunkan.
+        private const val AUTO_PLAY_CUE_MAX_AGE_MS = 500L
+        private const val AUTO_PLAY_TARGET_MAX_AGE_MS = 800L
+        private const val AUTO_PLAY_AIM_MAX_AGE_MS = 600L
+        private const val AUTO_PLAY_GEOMETRY_MAX_AGE_MS = 500L
+        private const val TAG_AP = "AutoPlay"
         private const val STUB_MAX_AGE_MS = 300L    // hasil garis putih game dianggap basi setelah ini
         private const val STUB_KEY_AIM_DEG = 0.6f   // aim berubah kurang dari ini = garis game yang sama
         private const val STUB_KEY_BALL_NORM = 0.003f   // bola bergeser kurang dari ini (normalized) = sama
