@@ -58,7 +58,8 @@ object ShotPlanner {
      *  - OPEN  : solid atau stripe, bukan bola 8 (kecuali tak ada bola lain terbaca).
      *  - SOLID : solid; bola 8 hanya kalau solid sudah habis.
      *  - STRIPE: stripe; bola 8 hanya kalau stripe sudah habis.
-     * Bola dengan pola UNKNOWN tidak dianggap legal (tetap dihitung sebagai penghalang).
+     * Bola dengan pola UNKNOWN (pola belum terbaca, misalnya tertutup garis atau dekat poket) tetap
+     * dianggap calon legal (bukan bola 8) supaya planner tidak buta; risikonya bisa menyentuh bola lawan.
      * Bola 8 dikenali dari warna BLACK. Catatan: "habis" dihitung dari bola yang terbaca saat ini,
      * jadi bola yang tertutup/misdeteksi bisa membuat bola 8 tampak boleh terlalu cepat.
      */
@@ -70,19 +71,22 @@ object ShotPlanner {
         val solids = HashSet<Int>()
         val stripes = HashSet<Int>()
         val eight = HashSet<Int>()
+        val unknown = HashSet<Int>()
         for (b in balls) {
             if (b.isPocketed) continue
-            val app = appearances[b.number] ?: continue
+            val app = appearances[b.number]
             when {
+                app == null -> unknown.add(b.number)
                 app.color == TargetBallColor.BLACK -> eight.add(b.number)
                 app.pattern == TargetBallPattern.SOLID -> solids.add(b.number)
                 app.pattern == TargetBallPattern.STRIPE -> stripes.add(b.number)
+                else -> unknown.add(b.number)
             }
         }
         return when (group) {
-            Group.OPEN -> (solids + stripes).ifEmpty { eight }
-            Group.SOLID -> solids.ifEmpty { eight }
-            Group.STRIPE -> stripes.ifEmpty { eight }
+            Group.OPEN -> (solids + stripes + unknown).ifEmpty { eight }
+            Group.SOLID -> (solids + unknown).ifEmpty { eight }
+            Group.STRIPE -> (stripes + unknown).ifEmpty { eight }
         }
     }
 
