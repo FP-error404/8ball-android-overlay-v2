@@ -130,6 +130,16 @@ class PredictorService : Service() {
     private var aimBeforeDeg = 0f
     private var aimIdleSinceMs = 0L
 
+    // Bacaan sudut MENTAH (sebelum deadband/aimSpeed/smoother) untuk loop Auto Aim. Filter tampilan itu
+    // menelan koreksi kecil (stik-saja: 1,6 derajat), sehingga loop tidak pernah melihat hasil swipe-nya.
+    private val rawAimAngle = FloatArray(RAW_AIM_BUF)
+    private val rawAimTime = LongArray(RAW_AIM_BUF)
+    private val rawAimLine = BooleanArray(RAW_AIM_BUF)
+    private var rawAimCount = 0
+    private var rawAimHead = 0
+    // Sejak kapan bidikan SAAT INI diprediksi masuk poket dan sah menurut aturan (0 = tidak).
+    @Volatile private var pocketValidSinceMs = 0L
+
     // Debug Auto Play: alasan terakhir tembakan tertahan (tampil di layar dan Logcat tag "AutoPlay").
     @Volatile private var autoPlayStatus = "-"
     private var autoPlayLastLogKey = ""
@@ -735,6 +745,14 @@ class PredictorService : Service() {
                                 val legalNow = plannerLegal
                                 val firstHit = pred.targetBallNumber
                                 val ruleOk = firstHit == null || legalNow.isEmpty() || legalNow.contains(firstHit)
+                                pocketValidSinceMs = if (pred.targetBallNumber != null && ruleOk &&
+                                    pred.targetLine.isNotEmpty() &&
+                                    pred.targetPathStatus == ShotGeometry.TargetPathStatus.VALID_POCKET
+                                ) {
+                                    if (pocketValidSinceMs == 0L) SystemClock.uptimeMillis() else pocketValidSinceMs
+                                } else {
+                                    0L
+                                }
                                 val predictsPocket = pred.targetBallNumber != null &&
                                     ruleOk &&
                                     pred.targetLine.isNotEmpty() &&
@@ -1307,6 +1325,7 @@ class PredictorService : Service() {
             if (fromLine) lastLineMs = now
             val prev = detectedAim
             val measured = stick.aimAngleDeg
+            pushRawAim(measured, fromLine, now)
             // Bola putih pindah (giliran baru / bola digeser): lepas kunci sudut.
             if (!lockCueX.isNaN() && !cueX.isNaN() &&
                 kotlin.math.hypot(cueX - lockCueX, cueY - lockCueY) > aimLockCueMovePx
@@ -1608,6 +1627,35 @@ class PredictorService : Service() {
         plannerNote = "bola ${chosen.targetNumber} ke poket ${chosen.pocketIndex}, potongan ${chosen.cutDeg.toInt()} derajat"
     }
 
+    private fun pushRawAim(angle: Float, fromLine: Boolean, now: Long) {
+        rawAimAngle[rawAimHead] = angle
+        rawAimTime[rawAimHead] = now
+        rawAimLine[rawAimHead] = fromLine
+        rawAimHead = (rawAimHead + 1) % RAW_AIM_BUF
+        if (rawAimCount < RAW_AIM_BUF) rawAimCount++
+    }
+
+    /**
+     * Median melingkar bacaan sudut mentah sejak [sinceMs]. null kalau sampel kurang dari [minSamples].
+     * Pair.second = true kalau sebagian besar sampel berasal dari garis putih (lebih akurat dari stik).
+     */
+    private fun rawAimMedianSince(sinceMs: Long, minSamples: Int = 3): Pair<Float, Boolean>? {
+        val vals = ArrayList<Float>()
+        var fromLine = 0
+        for (i in 0 until rawAimCount) {
+            if (rawAimTime[i] >= sinceMs) {
+                vals.add(rawAimAngle[i])
+                if (rawAimLine[i]) fromLine++
+            }
+        }
+        if (vals.size < minSamples) return null
+        val ref = vals[0]
+        val offsets = vals.map { wrapDeg(it - ref) }.sorted()
+        val mid = offsets.size / 2
+        val med = if (offsets.size % 2 == 1) offsets[mid] else (offsets[mid - 1] + offsets[mid]) * 0.5f
+        return Pair(wrapDeg(ref + med), fromLine * 2 >= vals.size)
+    }
+
     private fun wrapDeg(d: Float): Float {
         var x = d
         while (x > 180f) x -= 360f
@@ -1752,7 +1800,7 @@ class PredictorService : Service() {
         // Auto Aim: putar bidikan ke rencana planner (loop tertutup) sebelum boleh menembak.
         var plan: ShotPlanner.Candidate? = null
         if (OverlaySettings.autoAim) {
-            // Hasil swipe sebelumnya dinilai setelah gesture selesai dan sudut sempat settle.
+            // Hasil swipe sebelumnya dinilai dari bacaan MENTAH setelah gesture selesai dan sudut settle.
             val pending = aimPending
             if (pending != null) {
                 if (aimIdleSinceMs == 0L) aimIdleSinceMs = now
@@ -1760,25 +1808,42 @@ class PredictorService : Service() {
                     apReport("menunggu sudut settle setelah geser")
                     return
                 }
-                aimController.onResult(pending, wrapDeg(aim - aimBeforeDeg))
+                val after = rawAimMedianSince(aimIdleSinceMs + AUTO_AIM_SETTLE_MS - 150L)
+                if (after == null && now - aimIdleSinceMs < AUTO_AIM_MEASURE_TIMEOUT_MS) {
+                    apReport("mengukur sudut setelah geser")
+                    return
+                }
+                aimController.onResult(pending, if (after != null) wrapDeg(after.first - aimBeforeDeg) else 0f)
                 aimPending = null
                 aimIdleSinceMs = 0L
             }
-            plan = plannerBest
-            val planAge = now - plannerUpdatedMs
-            if (plan == null || planAge > AUTO_AIM_PLAN_MAX_AGE_MS) {
-                apReport("planner belum punya rencana", plannerNote)
-                return
-            }
-            val planStable = now - plannerStableSinceMs
-            if (planStable < AUTO_AIM_PLAN_STABLE_MS) {
-                apReport("menunggu rencana stabil", "${planStable}/${AUTO_AIM_PLAN_STABLE_MS}ms; $plannerNote")
-                return
-            }
-            val err = wrapDeg(plan.aimAngleDeg - aim)
-            if (kotlin.math.abs(err) > AUTO_AIM_TOL_DEG) {
-                stepAim(aim, err, screenW, screenH)
-                return
+
+            // Bidikan SAAT INI sudah diprediksi masuk poket dan sah menurut aturan: langsung tembak,
+            // tidak perlu diputar ke rencana lain.
+            val pocketSince = pocketValidSinceMs
+            val alreadyGood = pocketSince != 0L && now - pocketSince >= AUTO_AIM_PLAN_STABLE_MS
+            if (alreadyGood) {
+                apReport("bidikan sekarang sudah masuk poket")
+            } else {
+                plan = plannerBest
+                val planAge = now - plannerUpdatedMs
+                if (plan == null || planAge > AUTO_AIM_PLAN_MAX_AGE_MS) {
+                    apReport("planner belum punya rencana", plannerNote)
+                    return
+                }
+                val planStable = now - plannerStableSinceMs
+                if (planStable < AUTO_AIM_PLAN_STABLE_MS) {
+                    apReport("menunggu rencana stabil", "${planStable}/${AUTO_AIM_PLAN_STABLE_MS}ms; $plannerNote")
+                    return
+                }
+                val control = rawAimMedianSince(now - 300L)
+                val controlAim = control?.first ?: aim
+                val tol = if (control != null && control.second) AUTO_AIM_TOL_LINE_DEG else AUTO_AIM_TOL_STICK_DEG
+                val err = wrapDeg(plan.aimAngleDeg - controlAim)
+                if (kotlin.math.abs(err) > tol) {
+                    stepAim(controlAim, err, screenW, screenH)
+                    return
+                }
             }
         }
 
@@ -1795,22 +1860,21 @@ class PredictorService : Service() {
             return
         }
 
-        // Prediksi ShotGeometry harus valid beberapa saat berturut-turut.
-        val validSince = geomValidSinceMs
-        if (validSince == 0L) {
-            val need = if (OverlaySettings.autoPlayPocketOnly) "masuk poket" else "kena bola"
-            apReport("prediksi belum valid ($need)", "garis: $lastGeomNote")
-            return
-        }
-        val geomStable = now - validSince
-        if (geomStable < autoPlayGeomStableMs) {
-            apReport("menunggu geometri stabil", "${geomStable}/${autoPlayGeomStableMs}ms")
-            return
-        }
-
-        if (plan != null && predTargetNumber != plan.targetNumber) {
-            apReport("garis game mengincar bola lain", "rencana bola ${plan.targetNumber}, garis kena ${predTargetNumber ?: "-"}")
-            return
+        // Tanpa rencana planner (mode manual, atau bidikan sekarang sudah masuk poket): prediksi ShotGeometry
+        // harus valid beberapa saat berturut-turut. Dengan rencana planner, keputusan sudah dari planner
+        // dan sudutnya diukur dari bacaan mentah, jadi garis tampilan yang difilter tidak dipakai menahan tembakan.
+        if (plan == null) {
+            val validSince = geomValidSinceMs
+            if (validSince == 0L) {
+                val need = if (OverlaySettings.autoPlayPocketOnly) "masuk poket" else "kena bola"
+                apReport("prediksi belum valid ($need)", "garis: $lastGeomNote")
+                return
+            }
+            val geomStable = now - validSince
+            if (geomStable < autoPlayGeomStableMs) {
+                apReport("menunggu geometri stabil", "${geomStable}/${autoPlayGeomStableMs}ms")
+                return
+            }
         }
 
         val power = if (plan != null && OverlaySettings.autoPower) {
@@ -2408,7 +2472,10 @@ class PredictorService : Service() {
         private const val AUTO_PLAY_GEOMETRY_MAX_AGE_MS = 500L
         private const val TAG_AP = "AutoPlay"
         // Auto Aim
-        private const val AUTO_AIM_TOL_DEG = 0.7f           // error sudut yang masih diterima untuk menembak
+        private const val AUTO_AIM_TOL_LINE_DEG = 0.5f      // toleransi error sudut kalau sudut dibaca dari garis putih
+        private const val AUTO_AIM_TOL_STICK_DEG = 1.0f     // toleransi kalau hanya dari stik (kurang akurat)
+        private const val AUTO_AIM_MEASURE_TIMEOUT_MS = 1200L
+        private const val RAW_AIM_BUF = 12
         private const val AUTO_AIM_SETTLE_MS = 350L         // tunggu sudut settle setelah swipe pemutar
         private const val AUTO_AIM_PLAN_MAX_AGE_MS = 600L
         private const val AUTO_AIM_PLAN_STABLE_MS = 300L
