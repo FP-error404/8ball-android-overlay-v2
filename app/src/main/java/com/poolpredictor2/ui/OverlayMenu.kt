@@ -63,7 +63,8 @@ class OverlayMenu(
     private var theme: ThemeManager.OverlayTheme, // Diubah jadi var agar bisa refresh tema
     private val onRedraw: () -> Unit,
     private val onClose: () -> Unit,
-    private val onSaveFrame: () -> Unit = {}
+    private val onSaveFrame: () -> Unit = {},
+    private val onAutoPlayChanged: (Boolean) -> Unit = {}
 ) {
 
     private val handler = Handler(Looper.getMainLooper())
@@ -129,6 +130,10 @@ class OverlayMenu(
         build()
         startAnimations()
         windowManager.addView(root, params)
+    }
+
+    fun setMenuVisible(visible: Boolean) {
+        if (::root.isInitialized) root.visibility = if (visible) View.VISIBLE else View.GONE
     }
 
     fun destroy() {
@@ -715,6 +720,9 @@ class OverlayMenu(
         list.removeAllViews()
         when (currentTab) {
             0 -> {
+                list.addView(toggleRow("Auto Play", "Tampilkan kontrol Floating Bubble", false) {
+                    onAutoPlayChanged(it)
+                })
                 list.addView(toggleRow("Long Line / Full Guideline", "Garis dari bola putih", OverlaySettings.longGuideline) {
                     OverlaySettings.longGuideline = it; onRedraw()
                 })
