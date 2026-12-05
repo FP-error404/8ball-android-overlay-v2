@@ -58,8 +58,9 @@ object ShotPlanner {
      *  - OPEN  : solid atau stripe, bukan bola 8 (kecuali tak ada bola lain terbaca).
      *  - SOLID : solid; bola 8 hanya kalau solid sudah habis.
      *  - STRIPE: stripe; bola 8 hanya kalau stripe sudah habis.
-     * Bola dengan pola UNKNOWN (pola belum terbaca, misalnya tertutup garis atau dekat poket) tetap
-     * dianggap calon legal (bukan bola 8) supaya planner tidak buta; risikonya bisa menyentuh bola lawan.
+     * Bola dengan pola UNKNOWN (pola belum terbaca, misalnya tertutup garis atau dekat poket) hanya
+     * dipakai kalau TIDAK ada bola kelompok itu yang terbaca pasti, supaya planner tidak buta tapi
+     * tidak menyentuh bola lawan ketika bola yang pasti masih ada.
      * Bola 8 dikenali dari warna BLACK. Catatan: "habis" dihitung dari bola yang terbaca saat ini,
      * jadi bola yang tertutup/misdeteksi bisa membuat bola 8 tampak boleh terlalu cepat.
      */
@@ -84,9 +85,9 @@ object ShotPlanner {
             }
         }
         return when (group) {
-            Group.OPEN -> (solids + stripes + unknown).ifEmpty { eight }
-            Group.SOLID -> (solids + unknown).ifEmpty { eight }
-            Group.STRIPE -> (stripes + unknown).ifEmpty { eight }
+            Group.OPEN -> (solids + stripes).ifEmpty { unknown }.ifEmpty { eight }
+            Group.SOLID -> solids.ifEmpty { unknown }.ifEmpty { eight }
+            Group.STRIPE -> stripes.ifEmpty { unknown }.ifEmpty { eight }
         }
     }
 
