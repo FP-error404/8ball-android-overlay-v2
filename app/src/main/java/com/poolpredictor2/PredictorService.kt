@@ -52,6 +52,7 @@ import com.poolpredictor2.vision.StickState
 import com.poolpredictor2.vision.TableDetector
 import com.poolpredictor2.vision.TableRegion
 import com.poolpredictor2.vision.TargetBallAppearance
+import com.poolpredictor2.vision.TargetBallColor
 import com.poolpredictor2.vision.TargetBallDetector
 import com.poolpredictor2.vision.TargetBallPattern
 import com.poolpredictor2.vision.TargetBallResult
@@ -122,6 +123,8 @@ class PredictorService : Service() {
     @Volatile private var plannerStableSinceMs = 0L
     @Volatile private var plannerLegal: Set<Int> = emptySet()
     @Volatile private var plannerNote = "-"
+    @Volatile private var plannerStableAngleDeg = 0f   // sudut rencana saat timer kestabilan dimulai
+    private var eightOnlySinceMs = 0L                  // sejak kapan HANYA bola 8 yang tampak legal
     @Volatile private var predTargetNumber: Int? = null   // bola yang kena menurut bidikan SAAT INI
 
     // Auto Aim: memutar bidikan lewat swipe di meja, loop tertutup (dipelajari saat jalan).
@@ -1593,7 +1596,19 @@ class PredictorService : Service() {
             ShotGeometry.BallState(b.number, ShotGeometry.Vec2(b.position.x * rw, b.position.y * rh), b.isPocketed)
         }
         val group = ShotPlanner.Group.values()[OverlaySettings.playerGroup.coerceIn(0, 2)]
-        val legal = ShotPlanner.legalTargets(balls, targets.appearances, group)
+        val legalRaw = ShotPlanner.legalTargets(balls, targets.appearances, group)
+        // Bola 8 baru dianggap legal kalau "kelompok habis" itu bertahan beberapa saat (bola yang
+        // tertutup/misdeteksi bisa membuat kelompok tampak habis sesaat).
+        val onlyEight = legalRaw.isNotEmpty() &&
+            legalRaw.all { targets.appearances[it]?.color == TargetBallColor.BLACK }
+        val nowLegal = SystemClock.uptimeMillis()
+        if (onlyEight) {
+            if (eightOnlySinceMs == 0L) eightOnlySinceMs = nowLegal
+        } else {
+            eightOnlySinceMs = 0L
+        }
+        val eightWait = onlyEight && nowLegal - eightOnlySinceMs < EIGHT_CONFIRM_MS
+        val legal = if (eightWait) emptySet() else legalRaw
         plannerLegal = legal
 
         if (!OverlaySettings.bestShot && !OverlaySettings.autoAim) {
@@ -1608,7 +1623,11 @@ class PredictorService : Service() {
         if (top == null) {
             plannerBest = null
             plannerStableSinceMs = 0L
-            plannerNote = if (legal.isEmpty()) "tak ada bola legal terbaca (pola solid/stripe?)" else "tak ada tembakan bersih ke poket"
+            plannerNote = when {
+                eightWait -> "menunggu konfirmasi bola 8 (hanya bola 8 yang terbaca legal)"
+                legal.isEmpty() -> "tak ada bola legal terbaca (pola solid/stripe?)"
+                else -> "tak ada tembakan bersih ke poket"
+            }
             return
         }
         // Histeresis: tetap pada rencana sebelumnya selama skornya tidak jauh tertinggal, supaya tidak berganti-ganti.
@@ -1619,8 +1638,13 @@ class PredictorService : Service() {
             null
         }
         val chosen = if (keep != null && keep.score >= top.score - 8f) keep else top
-        if (prev == null || prev.targetNumber != chosen.targetNumber || prev.pocketIndex != chosen.pocketIndex) {
+        // Rencana baru dianggap stabil kalau bola/poket sama DAN sudutnya tidak bergeser dari saat timer mulai.
+        val angleDrift = kotlin.math.abs(wrapDeg(chosen.aimAngleDeg - plannerStableAngleDeg))
+        if (prev == null || prev.targetNumber != chosen.targetNumber || prev.pocketIndex != chosen.pocketIndex ||
+            angleDrift > PLAN_ANGLE_DRIFT_DEG
+        ) {
             plannerStableSinceMs = now
+            plannerStableAngleDeg = chosen.aimAngleDeg
         }
         plannerBest = chosen
         plannerUpdatedMs = now
@@ -2475,6 +2499,8 @@ class PredictorService : Service() {
         private const val AUTO_AIM_TOL_LINE_DEG = 0.5f      // toleransi error sudut kalau sudut dibaca dari garis putih
         private const val AUTO_AIM_TOL_STICK_DEG = 1.0f     // toleransi kalau hanya dari stik (kurang akurat)
         private const val AUTO_AIM_MEASURE_TIMEOUT_MS = 1200L
+        private const val PLAN_ANGLE_DRIFT_DEG = 0.6f       // rencana dianggap berubah kalau sudutnya bergeser sebesar ini
+        private const val EIGHT_CONFIRM_MS = 1500L          // bola 8 baru legal kalau kelompok habis bertahan selama ini
         private const val RAW_AIM_BUF = 12
         private const val AUTO_AIM_SETTLE_MS = 350L         // tunggu sudut settle setelah swipe pemutar
         private const val AUTO_AIM_PLAN_MAX_AGE_MS = 600L
