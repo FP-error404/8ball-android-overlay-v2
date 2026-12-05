@@ -749,6 +749,22 @@ class OverlayMenu(
                 list.addView(sliderRow("Aim Speed", "Kecepatan sudut mengikuti stik", 20, 100, (OverlaySettings.aimSpeed * 100).toInt(), { "$it%" }, {
                     OverlaySettings.aimSpeed = it / 100f
                 }))
+                list.addView(sectionDivider("AUTO PLAY: POSISI BAR POWER"))
+                list.addView(toggleRow("Tampilkan Titik Bar Power", "Penanda awal & akhir tarikan di layar (matikan saat main)", OverlaySettings.showPowerBarMarkers) {
+                    OverlaySettings.showPowerBarMarkers = it; onRedraw()
+                })
+                list.addView(sliderRow("Bar Power X", "Posisi mendatar bar power (dari kiri layar)", 0, 400, (OverlaySettings.powerBarX * 1000).toInt(), { "%.1f%%".format(it / 10f) }, {
+                    OverlaySettings.powerBarX = it / 1000f; onRedraw()
+                }))
+                list.addView(sliderRow("Bar Power Y Awal", "Titik pegangan stik (atas bar), dari atas layar", 100, 900, (OverlaySettings.powerBarStartY * 1000).toInt(), { "%.1f%%".format(it / 10f) }, {
+                    OverlaySettings.powerBarStartY = it / 1000f; onRedraw()
+                }))
+                list.addView(sliderRow("Bar Power Y Penuh", "Titik tarik untuk power 100% (bawah bar)", 100, 950, (OverlaySettings.powerBarFullY * 1000).toInt(), { "%.1f%%".format(it / 10f) }, {
+                    OverlaySettings.powerBarFullY = it / 1000f; onRedraw()
+                }))
+                list.addView(toggleRow("Hanya Tembak Jika Masuk Poket", "Auto Play menunggu prediksi bola target masuk poket", OverlaySettings.autoPlayPocketOnly) {
+                    OverlaySettings.autoPlayPocketOnly = it
+                })
                 list.addView(lockedRow("Swerve (Spin)", "Atur spin bola putih"))
                 list.addView(lockedRow("Throw / Contact Deviation", "Pergeseran kontak"))
                 list.addView(lockedRow("Prediction Depth", "Kedalaman perhitungan pantulan"))

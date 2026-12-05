@@ -39,9 +39,10 @@ class AutoPlayBubbleView(
     private val windowManager: WindowManager,
     private val layoutType: Int,
     private val onPlayPause: (Boolean) -> Unit,
-    private val onStop: () -> Unit
+    private val onStop: () -> Unit,
+    private val onTest: () -> Unit = {}
 ) {
-    private enum class Glyph { PLAY, PAUSE, STOP }
+    private enum class Glyph { PLAY, PAUSE, STOP, TEST }
 
     private val density = context.resources.displayMetrics.density
     private val circleSize = dp(50)
@@ -79,6 +80,13 @@ class AutoPlayBubbleView(
             setOnClickListener { onStop() }
         }
         frame.addView(stop, FrameLayout.LayoutParams(stopSize, stopSize, Gravity.BOTTOM or Gravity.END))
+
+        // Tombol "T": tes Accessibility Service (swipe kecil di tengah layar), tanpa menunggu deteksi.
+        val test = GlyphView(Glyph.TEST, 0xFF1565C0.toInt(), 0xFFFFFFFF.toInt()).apply {
+            contentDescription = "Auto Play: Test swipe"
+            setOnClickListener { onTest() }
+        }
+        frame.addView(test, FrameLayout.LayoutParams(stopSize, stopSize, Gravity.TOP or Gravity.END))
 
         val lp = WindowManager.LayoutParams(
             windowSize, windowSize, layoutType,
@@ -216,6 +224,11 @@ class AutoPlayBubbleView(
         private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0xFFFFFFFF.toInt() }
         private val path = Path()
         private val rect = RectF()
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFFFFF.toInt()
+            textAlign = Paint.Align.CENTER
+            isFakeBoldText = true
+        }
 
         override fun onDraw(canvas: Canvas) {
             val cx = width / 2f
@@ -242,6 +255,11 @@ class AutoPlayBubbleView(
                 Glyph.STOP -> {
                     rect.set(cx - u * 0.8f, cy - u * 0.8f, cx + u * 0.8f, cy + u * 0.8f)
                     canvas.drawRect(rect, inkPaint)
+                }
+                Glyph.TEST -> {
+                    textPaint.textSize = r * 1.15f
+                    val fm = textPaint.fontMetrics
+                    canvas.drawText("T", cx, cy - (fm.ascent + fm.descent) / 2f, textPaint)
                 }
             }
         }

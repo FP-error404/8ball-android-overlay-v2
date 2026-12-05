@@ -20,4 +20,11 @@ object OverlaySettings {
     @Volatile var autoCollapse = true      // menu menutup sendiri saat tidak disentuh
     @Volatile var overlayScale = 1.0f      // 0.8 .. 1.3, skala bubble dan menu
     @Volatile var diagnostics = false      // baris diagnostik (jumlah bola, stik, waktu deteksi) di atas meja
+
+    // Auto Play: posisi bar power di game (pecahan ukuran layar penuh) dan opsi
+    @Volatile var powerBarX = 0.080f           // tengah bar power (kiri layar)
+    @Volatile var powerBarStartY = 0.38f       // titik pegangan stik (atas bar)
+    @Volatile var powerBarFullY = 0.82f        // titik tarik untuk power 100% (bawah bar)
+    @Volatile var showPowerBarMarkers = false  // gambar penanda titik swipe supaya bisa disetel
+    @Volatile var autoPlayPocketOnly = false   // true = hanya tembak kalau prediksi masuk poket
 }
