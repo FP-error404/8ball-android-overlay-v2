@@ -95,6 +95,28 @@ class PredictorService : Service() {
     private var menu: OverlayMenu? = null
     private var autoPlayBubble: AutoPlayBubbleView? = null
     @Volatile private var isAutoPlayEnabled: Boolean = false
+    // Satu tembakan per sesi ON; perlu Pause lalu Play lagi untuk meng-arm tembakan berikutnya.
+    private val autoPlayShotDispatched = AtomicBoolean(false)
+
+    // Bar power 8 Ball Pool = strip vertikal di sisi kiri layar (landscape); power diatur dengan menarik
+    // stik di bar itu ke bawah lalu melepasnya. Nilai = pecahan ukuran layar penuh (diukur dari
+    // screenshot 2400x1080; sesuaikan kalau HP/rasio layarnya beda).
+    private val autoPlayBarX = 0.080f        // tengah bar
+    private val autoPlayBarStartY = 0.38f    // pegangan stik di bagian atas bar
+    private val autoPlayBarFullY = 0.82f     // titik tarik untuk power 100% (ujung bawah bar)
+    private val autoPlayPullMs = 600L        // lama tarikan dari atas ke titik power
+    private val autoPlayAimStableDeg = 0.6f  // sudut dianggap diam kalau bergeser kurang dari ini
+    private val autoPlayAimStableMs = 400L   // sudut harus diam selama ini sebelum menembak
+    private val autoPlayGeomStableMs = 400L  // prediksi ShotGeometry harus valid selama ini
+    @Volatile private var autoPlayLastAim = Float.NaN
+    @Volatile private var autoPlayAimChangedMs = 0L
+    // Sejak kapan prediksi ShotGeometry valid terus-menerus (0 = sedang tidak valid).
+    @Volatile private var geomValidSinceMs = 0L
+    // Timestamp hasil deteksi aktual; data yang hanya di-hold tidak boleh dipakai untuk Auto Play.
+    @Volatile private var autoPlayCueFreshAtMs = 0L
+    @Volatile private var autoPlayTargetFreshAtMs = 0L
+    @Volatile private var autoPlayAimFreshAtMs = 0L
+    @Volatile private var autoPlayGeometryFreshAtMs = 0L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isRunning = false
@@ -557,6 +579,7 @@ class PredictorService : Service() {
                     val tb = (table.bottom * img.height).toInt()
                     val lastCue = detectedCue
                     var cue: CueBallState? = null
+                    var cueFresh = false
 
                     val cStart = SystemClock.elapsedRealtimeNanos()
                     if (lastCue != null) {
@@ -567,7 +590,9 @@ class PredictorService : Service() {
                         )
                         if (tracked.state != null) {
                             cue = tracked.state
+                            cueFresh = true
                             lastCueSeenTime = uptime
+                            autoPlayCueFreshAtMs = uptime
                         } else if (tracked.occupied &&
                             uptime - lastCueSeenTime < Config.CUE_HOLD_MS
                         ) {
@@ -580,9 +605,15 @@ class PredictorService : Service() {
                             plane.rowStride, plane.pixelStride,
                             tl, tt, tr, tb
                         )
-                        if (cue != null) lastCueSeenTime = uptime
+                        if (cue != null) {
+                            cueFresh = true
+                            lastCueSeenTime = uptime
+                            autoPlayCueFreshAtMs = uptime
+                        }
                     }
                     handleCue(cue)
+                    // Hanya hasil deteksi/tracking aktual; posisi yang sekadar di-hold tidak boleh menembak.
+                    if (cueFresh && cue != null) maybeExecuteAutoPlay(cue)
                     cueNs = SystemClock.elapsedRealtimeNanos() - cStart
 
                     if (cue != null) {
@@ -674,6 +705,16 @@ class PredictorService : Service() {
                                     plane.rowStride, plane.pixelStride,
                                     pred, targets, table
                                 )
+                                val geometryNow = SystemClock.uptimeMillis()
+                                val predictsPocket = pred.targetBallNumber != null &&
+                                    pred.targetLine.isNotEmpty() &&
+                                    pred.targetPathStatus == ShotGeometry.TargetPathStatus.VALID_POCKET
+                                autoPlayGeometryFreshAtMs = geometryNow
+                                geomValidSinceMs = if (predictsPocket) {
+                                    if (geomValidSinceMs == 0L) geometryNow else geomValidSinceMs
+                                } else {
+                                    0L
+                                }
                                 if (pred.targetBallNumber == null) {
                                     lastGeomNote = "tak kena bola"
                                     logMiss("TARGET_MISS")
@@ -704,6 +745,8 @@ class PredictorService : Service() {
                             }
                             geomNs = SystemClock.elapsedRealtimeNanos() - gStart
                         } else if (!Config.USE_MOCK_DATA) {
+                            geomValidSinceMs = 0L
+                            autoPlayGeometryFreshAtMs = 0L
                             lastGeomNote = if (aim == null) "arah bidik tak terbaca" else "bola target tak terbaca"
                             if (aim == null) logMiss("STICK_MISS")
                             if (targets == null || targets.balls.isEmpty()) logMiss("TARGET_MISS")
@@ -711,6 +754,8 @@ class PredictorService : Service() {
                     } else {
                         handleTargets(null)
                         handleStick(null)
+                        geomValidSinceMs = 0L
+                        autoPlayGeometryFreshAtMs = 0L
                         lastGeomNote = "bola putih tak terbaca"
                         if (!Config.USE_MOCK_DATA) logMiss("CUE_MISS")
                     }
@@ -1202,11 +1247,15 @@ class PredictorService : Service() {
         if (result != null && result.balls.isNotEmpty()) {
             targetMissCount = 0
             detectedTargets = result
+            autoPlayTargetFreshAtMs = SystemClock.uptimeMillis()
             overlayDirty = true
         } else {
             targetMissCount++
             if (targetMissCount >= Config.TARGET_MISS_LIMIT && detectedTargets != null) {
                 detectedTargets = null
+                autoPlayTargetFreshAtMs = 0L
+                geomValidSinceMs = 0L
+                autoPlayGeometryFreshAtMs = 0L
                 overlayDirty = true
             }
         }
@@ -1274,6 +1323,7 @@ class PredictorService : Service() {
             // dikalikan panjang garis pantul.
             val angle = aimSmoother.push(rawAngle)
             detectedAim = StickState(angle, stick.votes)
+            autoPlayAimFreshAtMs = now
             overlayDirty = true
             mainHandler.post { refreshStatus() }
         } else {
@@ -1283,6 +1333,9 @@ class PredictorService : Service() {
                 lastLineAngle = Float.NaN
                 aimSmoother.reset()
                 detectedAim = null
+                autoPlayAimFreshAtMs = 0L
+                geomValidSinceMs = 0L
+                autoPlayGeometryFreshAtMs = 0L
                 overlayDirty = true
                 mainHandler.post { refreshStatus() }
             }
@@ -1305,6 +1358,11 @@ class PredictorService : Service() {
         detectedCue = null
         detectedTargets = null
         detectedAim = null
+        autoPlayCueFreshAtMs = 0L
+        autoPlayTargetFreshAtMs = 0L
+        autoPlayAimFreshAtMs = 0L
+        autoPlayGeometryFreshAtMs = 0L
+        geomValidSinceMs = 0L
         synchronized(trackerLock) { targetBallTracker.reset() }
     }
 
@@ -1367,6 +1425,8 @@ class PredictorService : Service() {
         autoPlayBubble?.destroy()
         autoPlayBubble = null
         isAutoPlayEnabled = false
+        GestureExecutor.cancelFromApp()
+        autoPlayShotDispatched.set(false)
         if (::themePrefs.isInitialized) {
             themePrefs.unregisterOnSharedPreferenceChangeListener(themePrefsListener)
         }
@@ -1400,6 +1460,12 @@ class PredictorService : Service() {
 
     private fun setAutoPlayEnabled(enabled: Boolean) {
         isAutoPlayEnabled = enabled
+        if (enabled) {
+            autoPlayShotDispatched.set(false)
+            autoPlayLastAim = Float.NaN
+        } else {
+            GestureExecutor.cancelFromApp()
+        }
         autoPlayBubble?.setPlaying(enabled)
         if (enabled) {
             menu?.setMenuVisible(false)
@@ -1408,7 +1474,7 @@ class PredictorService : Service() {
                     context = this,
                     windowManager = windowManager,
                     layoutType = getOverlayLayoutType(),
-                    onPlayPause = { playing -> isAutoPlayEnabled = playing },
+                    onPlayPause = { playing -> setAutoPlayEnabled(playing) },
                     onStop = { stopAutoPlayAndRestoreMenu() }
                 ).also { it.show() }
             }
@@ -1420,9 +1486,66 @@ class PredictorService : Service() {
 
     private fun stopAutoPlayAndRestoreMenu() {
         isAutoPlayEnabled = false
+        GestureExecutor.cancelFromApp()
+        autoPlayShotDispatched.set(false)
         autoPlayBubble?.destroy()
         autoPlayBubble = null
         menu?.setMenuVisible(true)
+    }
+
+    private fun angleDeltaDeg(a: Float, b: Float): Float {
+        var d = a - b
+        while (d > 180f) d -= 360f
+        while (d < -180f) d += 360f
+        return kotlin.math.abs(d)
+    }
+
+    /**
+     * Tembak dengan menarik stik di bar power (kiri layar) ke bawah sesuai Cue Power, lalu lepas.
+     * Hanya menembak kalau: bola putih fresh (dijamin pemanggil), sudut bidik terbaca dan diam,
+     * ShotGeometry memprediksi bola target kena, tidak ada gesture lain yang berjalan.
+     */
+    private fun maybeExecuteAutoPlay(cue: CueBallState) {
+        if (!isAutoPlayEnabled || autoPlayShotDispatched.get()) return
+        if (!GestureExecutor.isConnected() || GestureExecutor.isBusy()) return
+        val aim = detectedAim?.aimAngleDeg ?: return
+        if (!aim.isFinite()) return
+        val screenW = realW
+        val screenH = realH
+        if (screenW <= 0 || screenH <= 0) return
+        if (cue.x !in 0f..1f || cue.y !in 0f..1f) return
+
+        val now = SystemClock.uptimeMillis()
+        // Semua sumber wajib berasal dari hasil aktual yang masih segar (bukan posisi/sudut hold).
+        if (now - autoPlayCueFreshAtMs > AUTO_PLAY_CUE_MAX_AGE_MS) return
+        if (now - autoPlayTargetFreshAtMs > AUTO_PLAY_TARGET_MAX_AGE_MS) return
+        if (now - autoPlayAimFreshAtMs > AUTO_PLAY_AIM_MAX_AGE_MS) return
+        if (now - autoPlayGeometryFreshAtMs > AUTO_PLAY_GEOMETRY_MAX_AGE_MS) return
+
+        // Sudut harus diam dulu: jangan menembak saat stik masih digeser.
+        if (!autoPlayLastAim.isFinite() || angleDeltaDeg(aim, autoPlayLastAim) > autoPlayAimStableDeg) {
+            autoPlayLastAim = aim
+            autoPlayAimChangedMs = now
+            return
+        }
+        if (now - autoPlayAimChangedMs < autoPlayAimStableMs) return
+
+        // Prediksi ShotGeometry harus valid (bola target kena dan jalurnya ada) beberapa saat berturut-turut.
+        val validSince = geomValidSinceMs
+        if (validSince == 0L || now - validSince < autoPlayGeomStableMs) return
+        if (now - autoPlayGeometryFreshAtMs > AUTO_PLAY_GEOMETRY_MAX_AGE_MS) return
+
+        val power = OverlaySettings.cuePower.coerceIn(0.05f, 1.0f)
+        val barX = screenW * autoPlayBarX
+        val startY = screenH * autoPlayBarStartY
+        val endY = startY + (screenH * autoPlayBarFullY - startY) * power
+        if (barX !in 1f..(screenW - 2).toFloat() || endY !in 1f..(screenH - 2).toFloat()) return
+
+        if (GestureExecutor.swipeFromApp(barX, startY, barX, endY, autoPlayPullMs)) {
+            autoPlayShotDispatched.set(true)
+            autoPlayLastAim = Float.NaN
+            Log.i(Config.TAG_PERF, "AutoPlay pull bar=(${barX.toInt()},${startY.toInt()})->(${barX.toInt()},${endY.toInt()}) power=$power aim=$aim")
+        }
     }
 
     private fun setupMenu() {
@@ -1899,6 +2022,10 @@ class PredictorService : Service() {
     companion object {
         private const val COORD_LOG_TAG = "PP2_COORD"
         private const val TARGET_DETECT_INTERVAL_MS = 120L
+        private const val AUTO_PLAY_CUE_MAX_AGE_MS = 220L
+        private const val AUTO_PLAY_TARGET_MAX_AGE_MS = 450L
+        private const val AUTO_PLAY_AIM_MAX_AGE_MS = 300L
+        private const val AUTO_PLAY_GEOMETRY_MAX_AGE_MS = 300L
         private const val STUB_MAX_AGE_MS = 300L    // hasil garis putih game dianggap basi setelah ini
         private const val STUB_KEY_AIM_DEG = 0.6f   // aim berubah kurang dari ini = garis game yang sama
         private const val STUB_KEY_BALL_NORM = 0.003f   // bola bergeser kurang dari ini (normalized) = sama
