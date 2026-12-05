@@ -40,6 +40,7 @@ import android.widget.Toast
 import com.poolpredictor2.geometry.ShotGeometry
 import com.poolpredictor2.ui.MenuStatus
 import com.poolpredictor2.ui.OverlayMenu
+import com.poolpredictor2.ui.AutoPlayBubbleView
 import com.poolpredictor2.ui.OverlaySettings
 import com.poolpredictor2.vision.AimRefiner
 import com.poolpredictor2.vision.AimSmoother
@@ -61,10 +62,11 @@ import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ThreadFactory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.cos
@@ -91,6 +93,8 @@ class PredictorService : Service() {
     private lateinit var overlayCanvasView: TrajectoryOverlayView
     private lateinit var themePrefs: SharedPreferences
     private var menu: OverlayMenu? = null
+    private var autoPlayBubble: AutoPlayBubbleView? = null
+    @Volatile private var isAutoPlayEnabled: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isRunning = false
@@ -104,6 +108,7 @@ class PredictorService : Service() {
             if (themeManager.switchTheme(selected)) {
                 menu?.destroy()
                 setupMenu()
+                if (autoPlayBubble != null) menu?.setMenuVisible(false)
             }
         }
     }
@@ -148,12 +153,14 @@ class PredictorService : Service() {
 
     // Deteksi bola target jalan di thread worker sendiri supaya tidak memblokir bola putih & stik.
     // Frame disalin (snapshot) dulu karena Image ditutup setelah onFrame selesai.
-    private var targetExecutor: ExecutorService? = null
+    // Worker deteksi berjalan di pool background Kotlin, tidak pernah di Main Thread.
+    private var targetScope: CoroutineScope? = null
     private val targetBusy = AtomicBoolean(false)
     private var targetSnapshot: ByteBuffer? = null    // hanya disentuh thread capture saat worker tidak sibuk
     private val trackerLock = Any()
     @Volatile private var targetGeneration = 0        // naik saat deteksi direset; hasil lama dibuang
     @Volatile private var targetWorkNs = 0L           // lama deteksi bola target terakhir
+    @Volatile private var lastOverlayDrawMs = 0L
 
     // ---- Simpan frame debug ----
     @Volatile private var saveFrameRequested = false
@@ -344,11 +351,8 @@ class PredictorService : Service() {
             captureHandler = handler
 
             targetBusy.set(false)
-            targetExecutor = Executors.newSingleThreadExecutor(object : ThreadFactory {
-                override fun newThread(r: Runnable): Thread {
-                    return Thread(r, "pp2-target").apply { isDaemon = true }
-                }
-            })
+            targetScope?.cancel()
+            targetScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
             lastFpsTime = System.currentTimeMillis()
             frameCount = 0
@@ -463,13 +467,15 @@ class PredictorService : Service() {
         val tgMs = targetNs / 1_000_000L
         val sMs = stickNs / 1_000_000L
         val gMs = geomNs / 1_000_000L
+        val heaviest = listOf("TargetBallDetector" to tgMs, "ShotGeometry" to gMs, "TableDetector" to tMs, "CueBallDetector" to cMs, "Stick/Aim" to sMs)
+            .maxByOrNull { it.second }
         Log.d(
             Config.TAG_PERF,
-            "Table=${tMs}ms Cue=${cMs}ms Target=${tgMs}ms Stick=${sMs}ms Geometry=${gMs}ms"
+            "Table=${tMs}ms Cue=${cMs}ms TargetBallDetector=${tgMs}ms Stick/Aim=${sMs}ms ShotGeometry=${gMs}ms | TERBERAT=${heaviest?.first}:${heaviest?.second}ms"
         )
         Log.d(
             Config.TAG_PERF,
-            "TargetCount=$targetCount StickVotes=$stickVotes"
+            "TargetCount=$targetCount StickVotes=$stickVotes OverlayView=${lastOverlayDrawMs}ms"
         )
     }
 
@@ -737,7 +743,7 @@ class PredictorService : Service() {
         cue: CueBallState,
         uptime: Long
     ) {
-        val exec = targetExecutor ?: return
+        val scope = targetScope ?: return
         val dup = src.duplicate()
         dup.rewind()
         val need = dup.limit()
@@ -756,29 +762,25 @@ class PredictorService : Service() {
         // Sudut bidik terakhir: dipakai detektor untuk relaksasi filter khusus kandidat dekat sinar.
         val aimHint: Float? = detectedAim?.aimAngleDeg
         targetBusy.set(true)
-        try {
-            exec.execute {
-                val t0 = SystemClock.elapsedRealtimeNanos()
-                try {
-                    val result: TargetBallResult? = try {
-                        val raw = TargetBallDetector.detect(
-                            buffer, width, height, rowStride, pixelStride, table, cue, aimHint
-                        )
-                        synchronized(trackerLock) { targetBallTracker.update(raw, uptime) }
-                    } catch (_: Exception) {
-                        val st = synchronized(trackerLock) { targetBallTracker.update(null, uptime) }
-                        if (st.balls.isNotEmpty()) st else null
-                    }
-                    if (gen == targetGeneration) handleTargets(result)
+        scope.launch {
+            val t0 = SystemClock.elapsedRealtimeNanos()
+            try {
+                val result: TargetBallResult? = try {
+                    val raw = TargetBallDetector.detectHalfResolution(
+                        buffer, width, height, rowStride, pixelStride, table, cue, aimHint
+                    )
+                    synchronized(trackerLock) { targetBallTracker.update(raw, uptime) }
                 } catch (_: Exception) {
-                    // abaikan; frame berikutnya mencoba lagi
-                } finally {
-                    targetWorkNs = SystemClock.elapsedRealtimeNanos() - t0
-                    targetBusy.set(false)
+                    val st = synchronized(trackerLock) { targetBallTracker.update(null, uptime) }
+                    if (st.balls.isNotEmpty()) st else null
                 }
+                if (gen == targetGeneration) handleTargets(result)
+            } catch (_: Exception) {
+                // abaikan; frame berikutnya mencoba lagi
+            } finally {
+                targetWorkNs = SystemClock.elapsedRealtimeNanos() - t0
+                targetBusy.set(false)
             }
-        } catch (_: RejectedExecutionException) {
-            targetBusy.set(false)
         }
     }
 
@@ -1296,7 +1298,7 @@ class PredictorService : Service() {
         projection?.stop(); projection = null
         captureThread?.quitSafely(); captureThread = null
         captureHandler = null
-        targetExecutor?.shutdownNow(); targetExecutor = null
+        targetScope?.cancel(); targetScope = null
         targetSnapshot = null
         targetGeneration++
         tableRegion = null
@@ -1362,6 +1364,9 @@ class PredictorService : Service() {
         }
         menu?.destroy()
         menu = null
+        autoPlayBubble?.destroy()
+        autoPlayBubble = null
+        isAutoPlayEnabled = false
         if (::themePrefs.isInitialized) {
             themePrefs.unregisterOnSharedPreferenceChangeListener(themePrefsListener)
         }
@@ -1393,6 +1398,33 @@ class PredictorService : Service() {
         windowManager.addView(overlayCanvasView, params)
     }
 
+    private fun setAutoPlayEnabled(enabled: Boolean) {
+        isAutoPlayEnabled = enabled
+        autoPlayBubble?.setPlaying(enabled)
+        if (enabled) {
+            menu?.setMenuVisible(false)
+            if (autoPlayBubble == null) {
+                autoPlayBubble = AutoPlayBubbleView(
+                    context = this,
+                    windowManager = windowManager,
+                    layoutType = getOverlayLayoutType(),
+                    onPlayPause = { playing -> isAutoPlayEnabled = playing },
+                    onStop = { stopAutoPlayAndRestoreMenu() }
+                ).also { it.show() }
+            }
+        } else {
+            // Pause: bubble tetap tampil; hanya status Auto Play yang dimatikan.
+            menu?.setMenuVisible(false)
+        }
+    }
+
+    private fun stopAutoPlayAndRestoreMenu() {
+        isAutoPlayEnabled = false
+        autoPlayBubble?.destroy()
+        autoPlayBubble = null
+        menu?.setMenuVisible(true)
+    }
+
     private fun setupMenu() {
         val m = OverlayMenu(
             context = this,
@@ -1401,7 +1433,8 @@ class PredictorService : Service() {
             theme = themeManager.currentTheme,
             onRedraw = { overlayDirty = true },
             onClose = { stopSelf() },
-            onSaveFrame = { requestFrameSave() }
+            onSaveFrame = { requestFrameSave() },
+            onAutoPlayChanged = { enabled -> setAutoPlayEnabled(enabled) }
         )
         menu = m
         m.show()
@@ -1544,6 +1577,17 @@ class PredictorService : Service() {
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            val drawStartMs = System.currentTimeMillis()
+            try {
+                drawOverlay(canvas)
+            } finally {
+                val drawMs = System.currentTimeMillis() - drawStartMs
+                lastOverlayDrawMs = drawMs
+                if (drawMs >= 8L) Log.d(Config.TAG_PERF, "OverlayView.onDraw=${drawMs}ms")
+            }
+        }
+
+        private fun drawOverlay(canvas: Canvas) {
             if (OverlaySettings.overlayHidden) return
 
             val mockMode = Config.USE_MOCK_DATA
@@ -1701,10 +1745,13 @@ class PredictorService : Service() {
             )
             // Magnet poket dengan histeresis: poket yang frame lalu menarik garis dilepas lebih sulit.
             // Ganti bola target = lepas kunci.
+            val geometryStartMs = System.currentTimeMillis()
             var prediction = predict(lastSnappedPocket)
             if (lastSnappedPocket != null && prediction.targetBallNumber != lastSnappedTarget) {
                 prediction = predict(null)
             }
+            val geometryDrawMs = System.currentTimeMillis() - geometryStartMs
+            if (geometryDrawMs >= 4L) Log.d(Config.TAG_PERF, "ShotGeometry.onDraw=${geometryDrawMs}ms")
             lastSnappedPocket = prediction.snappedPocket
             lastSnappedTarget = prediction.targetBallNumber
 
