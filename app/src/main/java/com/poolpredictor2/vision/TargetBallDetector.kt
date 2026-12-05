@@ -313,6 +313,34 @@ object TargetBallDetector {
      * @param table meja yang sudah terkunci (relatif frame 0..1)
      * @param cue   bola putih yang sudah ada; dipakai sebagai zona pengecualian, tidak dideteksi ulang
      */
+    /**
+     * Deteksi dari frame setengah resolusi tanpa membuat salinan bitmap.
+     * Buffer tetap frame asli; stride efektif dilipatgandakan sehingga setiap sampel membaca
+     * piksel pada koordinat (2x, 2y). Hasil posisi tetap NORMALIZED 0..1, jadi tidak perlu
+     * dikalikan 2 lagi saat dipetakan ke ukuran layar/overlay.
+     */
+    fun detectHalfResolution(
+        buf: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        table: TableRegion,
+        cue: CueBallState,
+        aimAngleDeg: Float? = null
+    ): TargetBallResult {
+        val halfWidth = width / 2
+        val halfHeight = height / 2
+        if (halfWidth <= 0 || halfHeight <= 0) return emptyResult(0f)
+        val nowMs = System.currentTimeMillis()
+        val diag: DiagLog? =
+            if (LOG_REJECTS && nowMs - lastDiagMs >= LOG_MIN_GAP_MS) DiagLog(STEP, true) else null
+        return runDetect(
+            buf, halfWidth, halfHeight, rowStride * 2, pixelStride * 2,
+            table, cue, diag, aimAngleDeg
+        )
+    }
+
     fun detect(
         buf: ByteBuffer,
         width: Int,
