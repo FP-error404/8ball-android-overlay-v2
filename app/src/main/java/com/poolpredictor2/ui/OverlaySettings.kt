@@ -27,4 +27,10 @@ object OverlaySettings {
     @Volatile var powerBarFullY = 0.82f        // titik tarik untuk power 100% (bawah bar)
     @Volatile var showPowerBarMarkers = false  // gambar penanda titik swipe supaya bisa disetel
     @Volatile var autoPlayPocketOnly = false   // true = hanya tembak kalau prediksi masuk poket
+
+    // Planner & aturan
+    @Volatile var bestShot = true              // gambar rekomendasi tembakan terbaik (emas)
+    @Volatile var autoAim = true               // Auto Play memutar bidikan ke rekomendasi sebelum menembak
+    @Volatile var autoPower = false            // power dari jarak (perkiraan kasar), bukan slider Cue Power
+    @Volatile var playerGroup = 0              // 0 = bebas, 1 = solid (1-7), 2 = stripe (9-15)
 }

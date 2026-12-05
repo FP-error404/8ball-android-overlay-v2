@@ -733,7 +733,24 @@ class OverlayMenu(
                 list.addView(toggleRow("Ghost Ball / Prediction", "Cincin ghost ball & garis bola target", OverlaySettings.ghostBall) {
                     OverlaySettings.ghostBall = it; onRedraw()
                 })
-                list.addView(lockedRow("Best Shot Solver", "Rekomendasi tembakan terbaik"))
+                list.addView(toggleRow("Best Shot Solver", "Gambar rekomendasi tembakan terbaik (garis emas)", OverlaySettings.bestShot) {
+                    OverlaySettings.bestShot = it; onRedraw()
+                })
+                list.addView(actionRow(
+                    "Kelompok Bola Saya",
+                    "Dipakai aturan & planner: bebas / solid 1-7 / stripe 9-15",
+                    arrayOf("BEBAS", "SOLID", "STRIPE")[OverlaySettings.playerGroup.coerceIn(0, 2)]
+                ) {
+                    OverlaySettings.playerGroup = (OverlaySettings.playerGroup + 1) % 3
+                    onRedraw()
+                    fillContent()
+                })
+                list.addView(toggleRow("Auto Aim (eksperimen)", "Auto Play memutar bidikan ke rekomendasi sebelum menembak", OverlaySettings.autoAim) {
+                    OverlaySettings.autoAim = it
+                })
+                list.addView(toggleRow("Power Otomatis (kasar)", "Power dari jarak, bukan slider Cue Power (belum dikalibrasi)", OverlaySettings.autoPower) {
+                    OverlaySettings.autoPower = it
+                })
                 list.addView(lockedRow("Bank Shot Solver", "Hitung pantulan ke dinding meja"))
                 list.addView(lockedRow("Scratch Warning", "Peringatan jika berpotensi foul"))
                 list.addView(lockedRow("Combo & Carom Chain", "Urutan bola beruntun"))
