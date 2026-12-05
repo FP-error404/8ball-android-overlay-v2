@@ -1,22 +1,38 @@
 package com.poolpredictor2.ui
 
+import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
+import android.graphics.RectF
+import android.os.Build
+import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
-import android.widget.TextView
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 /**
- * Floating controller for Auto Play.
+ * Floating controller untuk Auto Play.
  *
- * The 50dp main circle toggles Play/Pause. A small Stop control is attached
- * to its lower-right edge so all three actions remain usable without making
- * the bubble itself oversized.
+ * - Lingkaran utama 50dp: tap = Play/Pause (ikon berganti), geser = pindahkan bubble.
+ * - Lepas setelah digeser: bubble otomatis menempel ke sisi kiri/kanan terdekat.
+ * - Tombol Stop kecil (24dp) di pojok kanan bawah lingkaran.
+ * - Window hanya seukuran bubble, dengan FLAG_NOT_FOCUSABLE + FLAG_NOT_TOUCH_MODAL, jadi tap di luar
+ *   bubble tetap masuk ke game.
+ *
+ * Ikon digambar dengan Canvas (bukan karakter teks) supaya tampil sama di semua HP; karakter "▶" di
+ * sebagian HP dirender sebagai emoji berwarna.
+ *
+ * Semua fungsi dipanggil dari main thread.
  */
 class AutoPlayBubbleView(
     private val context: Context,
@@ -25,12 +41,21 @@ class AutoPlayBubbleView(
     private val onPlayPause: (Boolean) -> Unit,
     private val onStop: () -> Unit
 ) {
+    private enum class Glyph { PLAY, PAUSE, STOP }
+
     private val density = context.resources.displayMetrics.density
-    private val size = dp(50)
-    private lateinit var root: FrameLayout
-    private lateinit var playPause: TextView
-    private lateinit var params: WindowManager.LayoutParams
+    private val circleSize = dp(50)
+    private val stopSize = dp(24)
+    private val windowSize = dp(58)          // 50dp lingkaran + sudut untuk tombol Stop
+    private val edgeMargin = dp(4)
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+
+    private var root: FrameLayout? = null
+    private var mainButton: GlyphView? = null
+    private var params: WindowManager.LayoutParams? = null
+    private var snapAnimator: ValueAnimator? = null
     private var isPlaying = true
+
     private var downRawX = 0f
     private var downRawY = 0f
     private var startX = 0
@@ -40,98 +65,185 @@ class AutoPlayBubbleView(
     private fun dp(value: Int) = (value * density).toInt()
 
     fun show() {
-        if (::root.isInitialized) return
-        root = FrameLayout(context)
-        playPause = TextView(context).apply {
-            text = "Ⅱ"
-            textSize = 23f
-            gravity = Gravity.CENTER
-            setTextColor(0xFFFFFFFF.toInt())
-            background = circle(0xFF242424.toInt(), 0xFFFF5252.toInt())
+        if (root != null) return
+        val frame = FrameLayout(context)
+
+        val main = GlyphView(Glyph.PAUSE, 0xFF242424.toInt(), 0xFFFF5252.toInt()).apply {
+            contentDescription = "Auto Play: Pause"
+            setOnTouchListener { _, event -> onMainTouch(event) }
         }
-        root.addView(playPause, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
-        val stop = TextView(context).apply {
-            text = "■"
-            textSize = 10f
-            gravity = Gravity.CENTER
-            setTextColor(0xFFFFFFFF.toInt())
-            background = circle(0xFFD32F2F.toInt(), 0xFFFFFFFF.toInt())
+        frame.addView(main, FrameLayout.LayoutParams(circleSize, circleSize, Gravity.TOP or Gravity.START))
+
+        val stop = GlyphView(Glyph.STOP, 0xFFD32F2F.toInt(), 0xFFFFFFFF.toInt()).apply {
+            contentDescription = "Auto Play: Stop"
             setOnClickListener { onStop() }
         }
-        root.addView(stop, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.BOTTOM or Gravity.END))
-        params = WindowManager.LayoutParams(
-            size, size, layoutType,
+        frame.addView(stop, FrameLayout.LayoutParams(stopSize, stopSize, Gravity.BOTTOM or Gravity.END))
+
+        val lp = WindowManager.LayoutParams(
+            windowSize, windowSize, layoutType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(12)
+            x = edgeMargin
             y = dp(180)
         }
-        playPause.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startX = params.x
-                    startY = params.y
-                    dragging = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - downRawX).toInt()
-                    val dy = (event.rawY - downRawY).toInt()
-                    if (abs(dx) > dp(5) || abs(dy) > dp(5)) dragging = true
-                    if (dragging) {
-                        params.x = (startX + dx).coerceAtLeast(0)
-                        params.y = (startY + dy).coerceAtLeast(0)
-                        try { windowManager.updateViewLayout(root, params) } catch (_: Exception) {}
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (dragging) {
-                        snapToNearestEdge()
-                    } else {
-                        isPlaying = !isPlaying
-                        updateIcon()
-                        onPlayPause(isPlaying)
-                    }
-                    true
-                }
-                else -> true
-            }
+
+        root = frame
+        mainButton = main
+        params = lp
+        windowManager.addView(frame, lp)
+    }
+
+    /** Sinkronkan ikon dengan status Auto Play (true = jalan, ikon Pause; false = berhenti, ikon Play). */
+    fun setPlaying(playing: Boolean) {
+        isPlaying = playing
+        applyGlyph()
+    }
+
+    /** Tempelkan lagi ke sisi terdekat (misal setelah layar diputar). */
+    fun snapNow() = snapToNearestEdge()
+
+    fun destroy() {
+        snapAnimator?.cancel()
+        snapAnimator = null
+        root?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        root = null
+        mainButton = null
+        params = null
+    }
+
+    private fun applyGlyph() {
+        mainButton?.let {
+            it.glyph = if (isPlaying) Glyph.PAUSE else Glyph.PLAY
+            it.contentDescription = if (isPlaying) "Auto Play: Pause" else "Auto Play: Play"
         }
-        windowManager.addView(root, params)
+    }
+
+    private fun onMainTouch(event: MotionEvent): Boolean {
+        val lp = params ?: return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                snapAnimator?.cancel()
+                downRawX = event.rawX
+                downRawY = event.rawY
+                startX = lp.x
+                startY = lp.y
+                dragging = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.rawX - downRawX
+                val dy = event.rawY - downRawY
+                if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) dragging = true
+                if (dragging) {
+                    val (w, h) = screenSize()
+                    lp.x = (startX + dx.toInt()).coerceIn(0, max(0, w - windowSize))
+                    lp.y = (startY + dy.toInt()).coerceIn(0, max(0, h - windowSize))
+                    applyLayout()
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (dragging) {
+                    snapToNearestEdge()
+                } else {
+                    isPlaying = !isPlaying
+                    applyGlyph()
+                    onPlayPause(isPlaying)
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> if (dragging) snapToNearestEdge()
+        }
+        return true
     }
 
     private fun snapToNearestEdge() {
-        val metrics = context.resources.displayMetrics
-        val maxX = (metrics.widthPixels - size).coerceAtLeast(0)
-        params.x = if (params.x + size / 2 < metrics.widthPixels / 2) 0 else maxX
-        params.y = params.y.coerceIn(0, (metrics.heightPixels - size).coerceAtLeast(0))
-        try { windowManager.updateViewLayout(root, params) } catch (_: Exception) {}
-    }
-
-    private fun updateIcon() {
-        if (::playPause.isInitialized) playPause.text = if (isPlaying) "Ⅱ" else "▶"
-    }
-
-    fun setPlaying(playing: Boolean) {
-        isPlaying = playing
-        updateIcon()
-    }
-
-    fun destroy() {
-        if (::root.isInitialized) {
-            try { windowManager.removeView(root) } catch (_: Exception) {}
+        val lp = params ?: return
+        val (w, h) = screenSize()
+        lp.y = lp.y.coerceIn(0, max(0, h - windowSize))
+        val targetX = if (lp.x + windowSize / 2 < w / 2) edgeMargin else max(0, w - windowSize - edgeMargin)
+        snapAnimator?.cancel()
+        snapAnimator = ValueAnimator.ofInt(lp.x, targetX).apply {
+            duration = 180L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                lp.x = it.animatedValue as Int
+                applyLayout()
+            }
+            start()
         }
     }
 
-    private fun circle(color: Int, stroke: Int) = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(color)
-        setStroke(dp(1), stroke)
+    private fun applyLayout() {
+        val r = root ?: return
+        val lp = params ?: return
+        try { windowManager.updateViewLayout(r, lp) } catch (_: Exception) {}
+    }
+
+    private fun screenSize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = windowManager.currentWindowMetrics.bounds
+            b.width() to b.height()
+        } else {
+            val m = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(m)
+            m.widthPixels to m.heightPixels
+        }
+    }
+
+    /** Lingkaran berisi ikon Play / Pause / Stop yang digambar langsung. */
+    private inner class GlyphView(
+        initialGlyph: Glyph,
+        private val fillColor: Int,
+        private val strokeColor: Int
+    ) : View(context) {
+
+        var glyph: Glyph = initialGlyph
+            set(value) {
+                field = value
+                invalidate()
+            }
+
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = fillColor }
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1).toFloat().coerceAtLeast(1f)
+            color = strokeColor
+        }
+        private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0xFFFFFFFF.toInt() }
+        private val path = Path()
+        private val rect = RectF()
+
+        override fun onDraw(canvas: Canvas) {
+            val cx = width / 2f
+            val cy = height / 2f
+            val r = min(width, height) / 2f - ringPaint.strokeWidth / 2f
+            canvas.drawCircle(cx, cy, r, bgPaint)
+            canvas.drawCircle(cx, cy, r, ringPaint)
+            val u = r * 0.45f
+            when (glyph) {
+                Glyph.PLAY -> {
+                    path.reset()
+                    path.moveTo(cx - u * 0.6f, cy - u)
+                    path.lineTo(cx - u * 0.6f, cy + u)
+                    path.lineTo(cx + u, cy)
+                    path.close()
+                    canvas.drawPath(path, inkPaint)
+                }
+                Glyph.PAUSE -> {
+                    rect.set(cx - u * 0.75f, cy - u, cx - u * 0.25f, cy + u)
+                    canvas.drawRoundRect(rect, u * 0.12f, u * 0.12f, inkPaint)
+                    rect.set(cx + u * 0.25f, cy - u, cx + u * 0.75f, cy + u)
+                    canvas.drawRoundRect(rect, u * 0.12f, u * 0.12f, inkPaint)
+                }
+                Glyph.STOP -> {
+                    rect.set(cx - u * 0.8f, cy - u * 0.8f, cx + u * 0.8f, cy + u * 0.8f)
+                    canvas.drawRect(rect, inkPaint)
+                }
+            }
+        }
     }
 }

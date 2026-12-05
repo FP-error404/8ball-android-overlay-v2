@@ -133,7 +133,11 @@ class OverlayMenu(
     }
 
     fun setMenuVisible(visible: Boolean) {
-        if (::root.isInitialized) root.visibility = if (visible) View.VISIBLE else View.GONE
+        if (!::root.isInitialized) return
+        // Menu muncul lagi (misal setelah Stop di Floating Bubble): bangun ulang tab Fitur supaya
+        // switch Auto Play kembali OFF, bukan tetap ON padahal bot sudah mati.
+        if (visible && root.visibility != View.VISIBLE && currentTab == 0) fillContent()
+        root.visibility = if (visible) View.VISIBLE else View.GONE
     }
 
     fun destroy() {
