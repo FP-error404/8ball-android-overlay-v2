@@ -34,6 +34,7 @@ class AimController {
     /** Mulai bidikan baru: hitung ulang percobaan, tetap ingat gain yang sudah dipelajari. */
     fun startNewAim() {
         attempts = 0
+        failedAxes = 0
         gaveUp = false
     }
 
@@ -83,9 +84,9 @@ class AimController {
     }
 
     private companion object {
-        const val MAX_ATTEMPTS = 8
+        const val MAX_ATTEMPTS = 16
         const val PROBE_PX = 50f
-        const val MAX_PX = 220f
+        const val MAX_PX = 400f
         const val MIN_PX = 4f
         const val NO_EFFECT_DEG = 0.15f     // perubahan lebih kecil dari ini = swipe tidak berpengaruh
         const val SMALL_DELTA_DEG = 0.4f    // perubahan sekecil ini tidak dipakai memperbarui gain
