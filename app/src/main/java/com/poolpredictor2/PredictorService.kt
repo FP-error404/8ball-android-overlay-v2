@@ -124,6 +124,10 @@ class PredictorService : Service() {
     @Volatile private var plannerLegal: Set<Int> = emptySet()
     @Volatile private var plannerNote = "-"
     @Volatile private var plannerStableAngleDeg = 0f   // sudut rencana saat timer kestabilan dimulai
+    // Keputusan tembakan yang DIKUNCI: target, poket, sudut, dan power tidak berubah-ubah sampai
+    // tembakan selesai atau meja berubah. plannerBest = rencana terkunci (atau calon yang belum stabil).
+    @Volatile private var lockedShot: ShotPlanner.Candidate? = null
+    private var lockedMissingSinceMs = 0L
     private var eightOnlySinceMs = 0L                  // sejak kapan HANYA bola 8 yang tampak legal
     @Volatile private var predTargetNumber: Int? = null   // bola yang kena menurut bidikan SAAT INI
 
@@ -748,8 +752,9 @@ class PredictorService : Service() {
                                 val legalNow = plannerLegal
                                 val firstHit = pred.targetBallNumber
                                 val ruleOk = firstHit == null || legalNow.isEmpty() || legalNow.contains(firstHit)
+                                // Hanya tembakan LANGSUNG ke poket (tanpa pantulan bantalan) yang boleh jadi jalan pintas.
                                 pocketValidSinceMs = if (pred.targetBallNumber != null && ruleOk &&
-                                    pred.targetLine.isNotEmpty() &&
+                                    pred.targetLine.size == 1 &&
                                     pred.targetPathStatus == ShotGeometry.TargetPathStatus.VALID_POCKET
                                 ) {
                                     if (pocketValidSinceMs == 0L) SystemClock.uptimeMillis() else pocketValidSinceMs
@@ -1521,6 +1526,7 @@ class PredictorService : Service() {
             aimController.startNewAim()
             aimPending = null
             aimIdleSinceMs = 0L
+            lockedShot = null
         } else {
             aimPending = null
             GestureExecutor.cancelFromApp()
@@ -1619,6 +1625,34 @@ class PredictorService : Service() {
 
         val plans = ShotPlanner.plan(ShotGeometry.Vec2(cue.x * rw, cue.y * rh), balls, legal, pockets, bounds, ballRadius)
         val now = SystemClock.uptimeMillis()
+        val tolPx = ballRadius * 1.5f
+
+        // 1) Sudah ada keputusan terkunci: pertahankan selama meja belum berubah (bola putih, bola target, poket
+        //    yang sama). ID bola dari tracker bisa berganti antar-frame, jadi dicocokkan lewat posisi.
+        val locked = lockedShot
+        if (locked != null) {
+            val still = plans.firstOrNull {
+                it.pocketIndex == locked.pocketIndex &&
+                    hypot((it.target.x - locked.target.x).toDouble(), (it.target.y - locked.target.y).toDouble()) < tolPx &&
+                    hypot((it.cue.x - locked.cue.x).toDouble(), (it.cue.y - locked.cue.y).toDouble()) < tolPx
+            }
+            if (still != null) {
+                lockedMissingSinceMs = 0L
+                plannerBest = locked
+                plannerUpdatedMs = now
+                plannerNote = "terkunci: bola ${locked.targetNumber} ke poket ${locked.pocketIndex}, potongan ${locked.cutDeg.toInt()} derajat"
+                return
+            }
+            if (lockedMissingSinceMs == 0L) lockedMissingSinceMs = now
+            if (now - lockedMissingSinceMs < LOCK_LOSS_MS) return   // hilang sebentar (deteksi berkedip): tahan dulu
+            Log.i(TAG_AP, "keputusan terkunci dilepas: meja berubah")
+            lockedShot = null
+            lockedMissingSinceMs = 0L
+            plannerBest = null
+            plannerStableSinceMs = 0L
+        }
+
+        // 2) Belum terkunci: pilih calon terbaik (dengan histeresis); kunci setelah stabil.
         val top = plans.firstOrNull()
         if (top == null) {
             plannerBest = null
@@ -1630,25 +1664,31 @@ class PredictorService : Service() {
             }
             return
         }
-        // Histeresis: tetap pada rencana sebelumnya selama skornya tidak jauh tertinggal, supaya tidak berganti-ganti.
         val prev = plannerBest
         val keep = if (prev != null) {
-            plans.firstOrNull { it.targetNumber == prev.targetNumber && it.pocketIndex == prev.pocketIndex }
+            plans.firstOrNull {
+                it.pocketIndex == prev.pocketIndex &&
+                    hypot((it.target.x - prev.target.x).toDouble(), (it.target.y - prev.target.y).toDouble()) < tolPx
+            }
         } else {
             null
         }
         val chosen = if (keep != null && keep.score >= top.score - 8f) keep else top
-        // Rencana baru dianggap stabil kalau bola/poket sama DAN sudutnya tidak bergeser dari saat timer mulai.
+        val samePlan = prev != null && prev.pocketIndex == chosen.pocketIndex &&
+            hypot((prev.target.x - chosen.target.x).toDouble(), (prev.target.y - chosen.target.y).toDouble()) < tolPx
         val angleDrift = kotlin.math.abs(wrapDeg(chosen.aimAngleDeg - plannerStableAngleDeg))
-        if (prev == null || prev.targetNumber != chosen.targetNumber || prev.pocketIndex != chosen.pocketIndex ||
-            angleDrift > PLAN_ANGLE_DRIFT_DEG
-        ) {
+        if (!samePlan || angleDrift > PLAN_ANGLE_DRIFT_DEG) {
             plannerStableSinceMs = now
             plannerStableAngleDeg = chosen.aimAngleDeg
         }
         plannerBest = chosen
         plannerUpdatedMs = now
         plannerNote = "bola ${chosen.targetNumber} ke poket ${chosen.pocketIndex}, potongan ${chosen.cutDeg.toInt()} derajat"
+        if (now - plannerStableSinceMs >= AUTO_AIM_PLAN_STABLE_MS) {
+            lockedShot = chosen
+            aimController.startNewAim()
+            Log.i(TAG_AP, "keputusan dikunci: $plannerNote aim=${"%.1f".format(chosen.aimAngleDeg)} power~${(chosen.suggestedPower * 100).toInt()}%")
+        }
     }
 
     private fun pushRawAim(angle: Float, fromLine: Boolean, now: Long) {
@@ -1842,22 +1882,25 @@ class PredictorService : Service() {
                 aimIdleSinceMs = 0L
             }
 
-            // Bidikan SAAT INI sudah diprediksi masuk poket dan sah menurut aturan: langsung tembak,
-            // tidak perlu diputar ke rencana lain.
+            // Planner punya prioritas. Jalan pintas "bidikan sekarang sudah masuk poket" hanya dipakai kalau
+            // planner sama sekali tidak punya rencana, dan hanya untuk tembakan langsung (tanpa pantulan).
             val pocketSince = pocketValidSinceMs
-            val alreadyGood = pocketSince != 0L && now - pocketSince >= AUTO_AIM_PLAN_STABLE_MS
+            val noPlanner = lockedShot == null && plannerBest == null
+            val alreadyGood = noPlanner && pocketSince != 0L && now - pocketSince >= AUTO_AIM_PLAN_STABLE_MS
             if (alreadyGood) {
-                apReport("bidikan sekarang sudah masuk poket")
+                apReport("planner kosong; bidikan sekarang langsung masuk poket")
             } else {
-                plan = plannerBest
-                val planAge = now - plannerUpdatedMs
-                if (plan == null || planAge > AUTO_AIM_PLAN_MAX_AGE_MS) {
-                    apReport("planner belum punya rencana", plannerNote)
+                plan = lockedShot
+                if (plan == null) {
+                    if (plannerBest == null || now - plannerUpdatedMs > AUTO_AIM_PLAN_MAX_AGE_MS) {
+                        apReport("planner belum punya rencana", plannerNote)
+                    } else {
+                        apReport("mengunci rencana", "${now - plannerStableSinceMs}/${AUTO_AIM_PLAN_STABLE_MS}ms; $plannerNote")
+                    }
                     return
                 }
-                val planStable = now - plannerStableSinceMs
-                if (planStable < AUTO_AIM_PLAN_STABLE_MS) {
-                    apReport("menunggu rencana stabil", "${planStable}/${AUTO_AIM_PLAN_STABLE_MS}ms; $plannerNote")
+                if (now - plannerUpdatedMs > AUTO_AIM_PLAN_MAX_AGE_MS) {
+                    apReport("rencana terkunci basi (bola tidak terlihat)", plannerNote)
                     return
                 }
                 val control = rawAimMedianSince(now - 300L)
@@ -1922,6 +1965,7 @@ class PredictorService : Service() {
         if (GestureExecutor.swipeFromApp(barX, startY, barX, endY, autoPlayPullMs)) {
             autoPlayShotDispatched.set(true)
             autoPlayLastAim = Float.NaN
+            lockedShot = null   // keputusan ini sudah dipakai; tembakan berikutnya dianalisis ulang
             apReport("SWIPE DIKIRIM", "x=${barX.toInt()} y=${startY.toInt()}->${endY.toInt()} power=${(power * 100).toInt()}%")
             Log.i(Config.TAG_PERF, "AutoPlay pull bar=(${barX.toInt()},${startY.toInt()})->(${barX.toInt()},${endY.toInt()}) power=$power aim=$aim")
         } else {
@@ -2346,7 +2390,8 @@ class PredictorService : Service() {
             canvas.drawLine(plan.cue.x - ox, plan.cue.y - oy, plan.ghost.x - ox, plan.ghost.y - oy, bestShotPaint)
             canvas.drawLine(plan.target.x - ox, plan.target.y - oy, plan.pocket.x - ox, plan.pocket.y - oy, bestShotPaint)
             canvas.drawCircle(plan.ghost.x - ox, plan.ghost.y - oy, plan.ballRadius, bestShotPaint)
-            val label = "${plan.cutDeg.toInt()}°" + if (plan.scratchRisk) " scratch?" else ""
+            val label = (if (plan === lockedShot) "KUNCI " else "") + "${plan.cutDeg.toInt()}°" +
+                if (plan.scratchRisk) " scratch?" else ""
             canvas.drawText(label, plan.ghost.x - ox + plan.ballRadius + 8f, plan.ghost.y - oy - plan.ballRadius, bestShotTextPaint)
         }
 
@@ -2500,6 +2545,7 @@ class PredictorService : Service() {
         private const val AUTO_AIM_TOL_STICK_DEG = 1.0f     // toleransi kalau hanya dari stik (kurang akurat)
         private const val AUTO_AIM_MEASURE_TIMEOUT_MS = 1200L
         private const val PLAN_ANGLE_DRIFT_DEG = 0.6f       // rencana dianggap berubah kalau sudutnya bergeser sebesar ini
+        private const val LOCK_LOSS_MS = 700L               // keputusan terkunci dilepas kalau rencananya hilang selama ini
         private const val EIGHT_CONFIRM_MS = 1500L          // bola 8 baru legal kalau kelompok habis bertahan selama ini
         private const val RAW_AIM_BUF = 12
         private const val AUTO_AIM_SETTLE_MS = 350L         // tunggu sudut settle setelah swipe pemutar
