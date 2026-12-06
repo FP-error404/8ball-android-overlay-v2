@@ -77,7 +77,7 @@ class GestureExecutor : AccessibilityService() {
                 moveTo(startX, startY)
                 lineTo(jitterX, jitterY)
             }
-            val first = GestureDescription.StrokeDescription(holdPath, 0L, 250L, true)
+            val first = GestureDescription.StrokeDescription(holdPath, 0L, HOLD_MS, true)
             val firstGesture = GestureDescription.Builder().addStroke(first).build()
             dispatchGesture(firstGesture, object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
@@ -258,6 +258,7 @@ class GestureExecutor : AccessibilityService() {
     companion object {
         private const val TAG = "GestureExecutor"
         private const val SEGMENT_DURATION_MS = 50L
+        private const val HOLD_MS = 150L            // jari menempel dulu sebelum bergerak
         private const val ABORT_RELEASE_MS = 80L
         private const val STUCK_TIMEOUT_MS = 4000L
         @Volatile private var lastStartMs = 0L

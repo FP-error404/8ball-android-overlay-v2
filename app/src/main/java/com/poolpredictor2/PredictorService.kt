@@ -103,7 +103,7 @@ class PredictorService : Service() {
     // Bar power 8 Ball Pool = strip vertikal di sisi kiri layar (landscape); power diatur dengan menarik
     // stik di bar itu ke bawah lalu melepasnya. Posisi bar (OverlaySettings.powerBarX / StartY / FullY)
     // dalam pecahan ukuran layar penuh, bisa disetel lewat menu tab Power & Spin.
-    private val autoPlayPullMs = 600L        // lama tarikan dari atas ke titik power
+    private val autoPlayPullMs = 450L        // lama tarikan dari atas ke titik power
     private val autoPlayAimStableDeg = 0.6f  // sudut dianggap diam kalau bergeser kurang dari ini
     private val autoPlayAimStableMs = 400L   // sudut harus diam selama ini sebelum menembak
     private val autoPlayGeomStableMs = 400L  // prediksi ShotGeometry harus valid selama ini
@@ -870,9 +870,13 @@ class PredictorService : Service() {
             val t0 = SystemClock.elapsedRealtimeNanos()
             try {
                 val result: TargetBallResult? = try {
-                    val raw = TargetBallDetector.detectHalfResolution(
-                        buffer, width, height, rowStride, pixelStride, table, cue, aimHint
-                    )
+                    val raw = if (OverlaySettings.houghDetector) {
+                        TargetBallDetector.detectHough(buffer, width, height, rowStride, pixelStride, table, cue)
+                    } else {
+                        TargetBallDetector.detectHalfResolution(
+                            buffer, width, height, rowStride, pixelStride, table, cue, aimHint
+                        )
+                    }
                     synchronized(trackerLock) { targetBallTracker.update(raw, uptime) }
                 } catch (_: Exception) {
                     val st = synchronized(trackerLock) { targetBallTracker.update(null, uptime) }
@@ -937,7 +941,15 @@ class PredictorService : Service() {
                     scanNote = "scan bola gagal: ${e.javaClass.simpleName}"
                 }
             }
-            drawDebugAnnotations(Canvas(dbg), width, height, debugScan, scanNote)
+            var houghRes: TargetBallResult? = null
+            if (scanTable != null && scanCue != null) {
+                try {
+                    houghRes = TargetBallDetector.detectHough(buf, width, height, rowStride, pixelStride, scanTable, scanCue)
+                } catch (_: Exception) {
+                    // abaikan; frame debug tetap disimpan tanpa lingkaran Hough
+                }
+            }
+            drawDebugAnnotations(Canvas(dbg), width, height, debugScan, scanNote, houghRes)
 
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val okRaw = saveBitmapToGallery(raw, "pp2_${stamp}_raw.png")
@@ -961,7 +973,8 @@ class PredictorService : Service() {
         width: Int,
         height: Int,
         scan: TargetBallDetector.DebugScan? = null,
-        scanNote: String? = null
+        scanNote: String? = null,
+        hough: TargetBallResult? = null
     ) {
         val tablePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -1010,6 +1023,18 @@ class PredictorService : Service() {
                 canvas.drawCircle(cx, cy, 2.5f, dotPaint)
             }
         }
+        // Hasil detektor Hough (magenta) untuk dibandingkan dengan detektor lama (kuning = tracker).
+        if (hough != null) {
+            val houghPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 3f
+                color = Color.rgb(255, 64, 255)
+            }
+            val hr = hough.ballRadius * width
+            for (b in hough.balls) {
+                canvas.drawCircle(b.position.x * width, b.position.y * height, hr, houghPaint)
+            }
+        }
         val aim = detectedAim
         val aimText = if (aim != null) {
             "stik %.1f".format(aim.aimAngleDeg) + (if (aimFromLine) " (garis)" else "")
@@ -1029,7 +1054,8 @@ class PredictorService : Service() {
             setShadowLayer(3f, 1f, 1f, Color.BLACK)
         }
         val bottomLines = ArrayList<String>()
-        bottomLines.add("merah=ditolak (alasan di label) abu=dilewati hijau=diterima scan kuning=tracker")
+        bottomLines.add("merah=ditolak (alasan di label) abu=dilewati hijau=diterima scan kuning=tracker magenta=Hough")
+        if (hough != null) bottomLines.add("hough: ${hough.balls.size} bola | ${TargetBallDetector.lastHoughSummary}")
         bottomLines.add(stickCueDiagText())
         bottomLines.add(dbgStubNote)
         if (scanNote != null) bottomLines.add(scanNote)
@@ -1578,6 +1604,7 @@ class PredictorService : Service() {
         tableRight: Float,
         tableBottom: Float
     ) {
+        TargetBallDetector.relaxEverywhere = OverlaySettings.relaxBallDetection
         val rw = realW
         val rh = realH
         if (targets == null || targets.balls.isEmpty() || rw <= 0 || rh <= 0) {
@@ -1687,7 +1714,7 @@ class PredictorService : Service() {
         if (now - plannerStableSinceMs >= AUTO_AIM_PLAN_STABLE_MS) {
             lockedShot = chosen
             aimController.startNewAim()
-            Log.i(TAG_AP, "keputusan dikunci: $plannerNote aim=${"%.1f".format(chosen.aimAngleDeg)} power~${(chosen.suggestedPower * 100).toInt()}%")
+            Log.i(TAG_AP, "keputusan dikunci: $plannerNote aim=${"%.1f".format(chosen.aimAngleDeg)} power~${(ShotPlanner.powerFor(chosen, OverlaySettings.powerScale) * 100).toInt()}% jarak bola putih=${chosen.cueToGhost.toInt()}px bola target=${chosen.targetToPocket.toInt()}px")
         }
     }
 
@@ -1727,60 +1754,87 @@ class PredictorService : Service() {
         return x
     }
 
-    /** Titik awal swipe pemutar bidikan: bagian meja yang paling jauh dari bola mana pun. */
-    private fun pickAimSwipeStart(screenW: Int, screenH: Int): Pair<Float, Float> {
-        val table = tableRegion ?: return Pair(screenW * 0.5f, screenH * 0.75f)
-        val cue = detectedCue
+    /** Rencana satu swipe pemutar bidikan: titik awal, arah singgung (satuan), dan jarak ke bola putih. */
+    private class AimSwipePlan(val sx: Float, val sy: Float, val tx: Float, val ty: Float, val radius: Float)
+
+    /**
+     * Swipe pemutar bidikan dibuat SINGGUNG pada jarak tetap dari bola putih (bidikan berputar mengikuti jari
+     * yang melingkari bola putih; makin jauh makin halus). Titik awal dipilih di arah yang paling lega dari
+     * bola lain, dengan seluruh jalur swipe (kedua arah) tetap di dalam meja.
+     */
+    private fun planAimSwipe(screenW: Int, screenH: Int): AimSwipePlan? {
+        val table = tableRegion ?: return null
+        val cue = detectedCue ?: return null
+        val cx = cue.x * screenW
+        val cy = cue.y * screenH
+        val tl = table.left * screenW
+        val tt = table.top * screenH
+        val tr = table.right * screenW
+        val tb = table.bottom * screenH
+        val tableW = tr - tl
+        val margin = tableW * 0.03f
         val balls = detectedTargets?.balls.orEmpty()
-        val fracs = listOf(
-            0.5f to 0.80f, 0.5f to 0.22f, 0.3f to 0.50f, 0.7f to 0.50f, 0.3f to 0.80f, 0.7f to 0.22f
-        )
-        var best = fracs[0]
-        var bestD = -1f
-        for (f in fracs) {
-            val px = (table.left + f.first * (table.right - table.left)) * screenW
-            val py = (table.top + f.second * (table.bottom - table.top)) * screenH
-            var minD = Float.MAX_VALUE
-            if (cue != null) minD = kotlin.math.min(minD, hypot((px - cue.x * screenW).toDouble(), (py - cue.y * screenH).toDouble()).toFloat())
-            for (b in balls) {
-                minD = kotlin.math.min(minD, hypot((px - b.position.x * screenW).toDouble(), (py - b.position.y * screenH).toDouble()).toFloat())
+        for (radiusScale in floatArrayOf(1f, 0.7f, 0.5f)) {
+            val r = (tableW * AIM_SWIPE_RADIUS_FRAC * radiusScale).coerceAtLeast(100f)
+            var best: AimSwipePlan? = null
+            var bestD = -1f
+            for (k in 0 until 16) {
+                val phi = Math.toRadians(k * 22.5)
+                val ux = kotlin.math.cos(phi).toFloat()
+                val uy = kotlin.math.sin(phi).toFloat()
+                val sx = cx + ux * r
+                val sy = cy + uy * r
+                val tx = -uy
+                val ty = ux
+                var inside = true
+                for (sgn in floatArrayOf(-1f, 0f, 1f)) {
+                    val px = sx + tx * AIM_SWIPE_REACH_PX * sgn
+                    val py = sy + ty * AIM_SWIPE_REACH_PX * sgn
+                    if (px < tl + margin || px > tr - margin || py < tt + margin || py > tb - margin) inside = false
+                }
+                if (!inside) continue
+                var minD = Float.MAX_VALUE
+                for (b in balls) {
+                    minD = kotlin.math.min(minD, hypot((sx - b.position.x * screenW).toDouble(), (sy - b.position.y * screenH).toDouble()).toFloat())
+                }
+                if (minD > bestD) {
+                    bestD = minD
+                    best = AimSwipePlan(sx, sy, tx, ty, r)
+                }
             }
-            if (minD > bestD) {
-                bestD = minD
-                best = f
-            }
+            if (best != null) return best
         }
-        return Pair(
-            (table.left + best.first * (table.right - table.left)) * screenW,
-            (table.top + best.second * (table.bottom - table.top)) * screenH
-        )
+        return null
     }
 
-    /** Satu langkah Auto Aim: swipe di meja untuk mengurangi error sudut menuju rencana. */
+    /** Satu langkah Auto Aim: swipe singgung di meja untuk mengurangi error sudut menuju rencana. */
     private fun stepAim(aim: Float, err: Float, screenW: Int, screenH: Int) {
         if (aimController.gaveUp) {
             apReport("auto aim menyerah", "swipe tidak mengubah sudut; matikan Auto Aim atau putar bidikan manual")
             return
         }
-        val move = aimController.nextMove(err)
+        val swipe = planAimSwipe(screenW, screenH)
+        if (swipe == null) {
+            apReport("auto aim: tak ada titik swipe aman di meja", "bola putih terlalu dekat tepi?")
+            return
+        }
+        val move = aimController.nextMove(err, swipe.radius)
         if (move == null) {
             apReport("auto aim tak konvergen", "sisa error ${"%.1f".format(err)} derajat setelah ${aimController.attemptsUsed}x")
             return
         }
-        val (sx, sy) = pickAimSwipeStart(screenW, screenH)
-        val horizontal = move.axis == AimController.Axis.HORIZONTAL
-        val ex = if (horizontal) (sx + move.px).coerceIn(2f, screenW - 3f) else sx
-        val ey = if (horizontal) sy else (sy + move.px).coerceIn(2f, screenH - 3f)
-        val actualPx = if (horizontal) ex - sx else ey - sy
-        if (kotlin.math.abs(actualPx) < 2f) {
-            apReport("auto aim: titik swipe terlalu dekat tepi layar")
-            return
-        }
-        if (GestureExecutor.swipeFromApp(sx, sy, ex, ey, 350L)) {
-            aimPending = AimController.Move(move.axis, actualPx)
+        val px = move.px.coerceIn(-AIM_SWIPE_REACH_PX, AIM_SWIPE_REACH_PX)
+        val ex = swipe.sx + swipe.tx * px
+        val ey = swipe.sy + swipe.ty * px
+        if (GestureExecutor.swipeFromApp(swipe.sx, swipe.sy, ex, ey, 300L)) {
+            aimPending = AimController.Move(px, swipe.radius)
             aimBeforeDeg = aim
             aimIdleSinceMs = 0L
-            apReport("menggeser bidikan", "error ${"%.1f".format(err)} derajat, ${actualPx.toInt()}px, percobaan ${aimController.attemptsUsed}")
+            val gainTxt = if (aimController.gain.isNaN()) "belajar" else "gain ${aimController.gain.toInt()}"
+            apReport(
+                "menggeser bidikan",
+                "error ${"%.1f".format(err)} derajat, ${px.toInt()}px pada jarak ${swipe.radius.toInt()}px, $gainTxt, percobaan ${aimController.attemptsUsed}"
+            )
         } else {
             apReport("swipe bidikan DITOLAK sistem", "lihat Logcat tag GestureExecutor")
         }
@@ -1922,8 +1976,9 @@ class PredictorService : Service() {
             return
         }
         val stableFor = now - autoPlayAimChangedMs
-        if (stableFor < autoPlayAimStableMs) {
-            apReport("menunggu sudut diam", "${stableFor}/${autoPlayAimStableMs}ms")
+        val needStable = if (plan != null) AUTO_AIM_FINAL_STABLE_MS else autoPlayAimStableMs
+        if (stableFor < needStable) {
+            apReport("menunggu sudut diam", "${stableFor}/${needStable}ms")
             return
         }
 
@@ -1945,7 +2000,7 @@ class PredictorService : Service() {
         }
 
         val power = if (plan != null && OverlaySettings.autoPower) {
-            plan.suggestedPower.coerceIn(0.05f, 1.0f)
+            ShotPlanner.powerFor(plan, OverlaySettings.powerScale).coerceIn(0.05f, 1.0f)
         } else {
             OverlaySettings.cuePower.coerceIn(0.05f, 1.0f)
         }
@@ -2363,7 +2418,8 @@ class PredictorService : Service() {
             }
             val ms = targetWorkNs / 1_000_000L
             canvas.drawText(
-                "bola=$count | $aimText | garis: $lastGeomNote | deteksi bola ${ms}ms | ${"%.0f".format(lastFps)} fps",
+                "bola=$count | $aimText | garis: $lastGeomNote | deteksi bola ${ms}ms | ${"%.0f".format(lastFps)} fps" +
+                    if (OverlaySettings.houghDetector) " | ${TargetBallDetector.lastHoughSummary}" else "",
                 tableBounds.left + 8f, tableBounds.top - 14f, diagTextPaint
             )
         }
@@ -2544,13 +2600,16 @@ class PredictorService : Service() {
         private const val AUTO_AIM_TOL_LINE_DEG = 0.5f      // toleransi error sudut kalau sudut dibaca dari garis putih
         private const val AUTO_AIM_TOL_STICK_DEG = 1.0f     // toleransi kalau hanya dari stik (kurang akurat)
         private const val AUTO_AIM_MEASURE_TIMEOUT_MS = 1200L
+        private const val AIM_SWIPE_RADIUS_FRAC = 0.28f    // jarak titik swipe dari bola putih (pecahan lebar meja)
+        private const val AIM_SWIPE_REACH_PX = 90f          // panjang swipe maksimum ke tiap arah (px)
         private const val PLAN_ANGLE_DRIFT_DEG = 0.6f       // rencana dianggap berubah kalau sudutnya bergeser sebesar ini
         private const val LOCK_LOSS_MS = 700L               // keputusan terkunci dilepas kalau rencananya hilang selama ini
         private const val EIGHT_CONFIRM_MS = 1500L          // bola 8 baru legal kalau kelompok habis bertahan selama ini
         private const val RAW_AIM_BUF = 12
-        private const val AUTO_AIM_SETTLE_MS = 350L         // tunggu sudut settle setelah swipe pemutar
+        private const val AUTO_AIM_SETTLE_MS = 250L         // tunggu sudut settle setelah swipe pemutar
         private const val AUTO_AIM_PLAN_MAX_AGE_MS = 600L
-        private const val AUTO_AIM_PLAN_STABLE_MS = 300L
+        private const val AUTO_AIM_PLAN_STABLE_MS = 200L
+        private const val AUTO_AIM_FINAL_STABLE_MS = 150L  // sudut diam sebelum menembak kalau memakai rencana terkunci
         private const val STUB_MAX_AGE_MS = 300L    // hasil garis putih game dianggap basi setelah ini
         private const val STUB_KEY_AIM_DEG = 0.6f   // aim berubah kurang dari ini = garis game yang sama
         private const val STUB_KEY_BALL_NORM = 0.003f   // bola bergeser kurang dari ini (normalized) = sama
