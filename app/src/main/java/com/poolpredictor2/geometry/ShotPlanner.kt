@@ -39,7 +39,7 @@ object ShotPlanner {
         val cueToGhost: Float,
         val targetToPocket: Float,
         val scratchRisk: Boolean,
-        /** Perkiraan kasar 0..1 dari jarak total; BELUM dikalibrasi ke power game. */
+        /** Power dasar 0..1 dari model jarak (skala 100%); pakai [powerFor] untuk menerapkan skala kekuatan. */
         val suggestedPower: Float,
         val score: Float
     )
@@ -50,8 +50,14 @@ object ShotPlanner {
     private const val SIDE_APPROACH_DEG = 48f     // sudut masuk maksimum ke poket samping
     private const val CLEARANCE_FACTOR = 0.97f    // jarak bebas minimum = 2R x faktor ini
     private const val SCRATCH_PENALTY = 45f
-    private const val POWER_MIN = 0.25f
-    private const val POWER_MAX = 0.90f
+    // Model power: gesekan meja konstan, jadi jarak yang ditempuh bola ~ (kecepatan awal)^2 ~ power^2.
+    // Bola putih harus menempuh jarak ke ghost ball, lalu bola target mendapat kecepatan ~ cos(potongan)
+    // dari kecepatan bola putih dan harus menempuh jarak ke poket (plus sisa supaya masuk).
+    // Angka di bawah perkiraan awal; sesuaikan dengan slider Kekuatan Otomatis di menu.
+    private const val POWER_MARGIN = 0.6f             // sisa jarak bola target melewati poket (60%)
+    private const val POWER_FULL_TRAVEL_WIDTHS = 4f   // jarak tempuh power 100% dalam lebar meja
+    private const val POWER_MIN = 0.12f
+    private const val POWER_MAX = 1.0f
 
     /**
      * Bola yang BOLEH disentuh pertama menurut aturan.
@@ -113,7 +119,7 @@ object ShotPlanner {
             for ((pi, pocket) in pockets.withIndex()) {
                 val tp = pocket - t.position
                 val dTP = tp.length()
-                if (dTP < 3f * ballRadius) continue
+                if (dTP < 0.8f * ballRadius) continue   // bola di ujung poket tetap boleh (tinggal disentil)
                 val dir = tp.normalized()
 
                 // Ghost ball: tempat pusat bola putih saat menyentuh bola target.
@@ -179,7 +185,12 @@ object ShotPlanner {
                 if (cutDeg > 55f) score -= (cutDeg - 55f) * 1.5f
                 if (scratch) score -= SCRATCH_PENALTY
 
-                val power = (0.30f + 0.55f * travel.coerceIn(0f, 1.2f)).coerceIn(POWER_MIN, POWER_MAX)
+                // Jarak efektif yang harus dibayar kecepatan awal: bola putih ke ghost + bola target ke poket
+                // dibagi cos^2(potongan) (potongan tipis memindahkan lebih sedikit energi ke bola target).
+                val cosSq = (cosCut * cosCut).coerceAtLeast(0.12f)
+                val effectiveTravel = dCG + dTP * (1f + POWER_MARGIN) / cosSq
+                val fullTravel = bounds.width * POWER_FULL_TRAVEL_WIDTHS
+                val power = sqrt(effectiveTravel / fullTravel).coerceIn(POWER_MIN, POWER_MAX)
                 val aimDeg = Math.toDegrees(atan2(cg.y.toDouble(), cg.x.toDouble())).toFloat()
 
                 out.add(
@@ -195,6 +206,10 @@ object ShotPlanner {
         out.sortByDescending { it.score }
         return out
     }
+
+    /** Power akhir 0..1: power dasar dikali skala kekuatan dari menu (1.0 = apa adanya). */
+    fun powerFor(c: Candidate, scale: Float): Float =
+        (c.suggestedPower * scale).coerceIn(POWER_MIN, POWER_MAX)
 
     private fun dot(a: Vec2, b: Vec2): Float = a.x * b.x + a.y * b.y
 
