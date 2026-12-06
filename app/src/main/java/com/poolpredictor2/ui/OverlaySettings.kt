@@ -31,6 +31,9 @@ object OverlaySettings {
     // Planner & aturan
     @Volatile var bestShot = true              // gambar rekomendasi tembakan terbaik (emas)
     @Volatile var autoAim = true               // Auto Play memutar bidikan ke rekomendasi sebelum menembak
-    @Volatile var autoPower = false            // power dari jarak (perkiraan kasar), bukan slider Cue Power
+    @Volatile var autoPower = true             // power dihitung bot (jarak + sudut potong), bukan slider Cue Power
+    @Volatile var houghDetector = true         // true = detektor Hough radius tetap (baru); false = detektor kontur lama
+    @Volatile var relaxBallDetection = true    // deteksi bola longgar di semua area (bukan hanya dekat sinar bidik)
+    @Volatile var powerScale = 1.0f            // skala kekuatan power otomatis (0.5 - 1.5)
     @Volatile var playerGroup = 0              // 0 = bebas, 1 = solid (1-7), 2 = stripe (9-15)
 }

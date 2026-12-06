@@ -748,9 +748,18 @@ class OverlayMenu(
                 list.addView(toggleRow("Auto Aim (eksperimen)", "Auto Play memutar bidikan ke rekomendasi sebelum menembak", OverlaySettings.autoAim) {
                     OverlaySettings.autoAim = it
                 })
-                list.addView(toggleRow("Power Otomatis (kasar)", "Power dari jarak, bukan slider Cue Power (belum dikalibrasi)", OverlaySettings.autoPower) {
+                list.addView(toggleRow("Power Otomatis", "Bot menghitung power dari jarak & sudut potong (slider Cue Power diabaikan)", OverlaySettings.autoPower) {
                     OverlaySettings.autoPower = it
                 })
+                list.addView(toggleRow("Detektor Bola Hough (baru)", "Deteksi lingkaran radius tetap, bola berhimpitan tetap terbaca; mati = detektor lama", OverlaySettings.houghDetector) {
+                    OverlaySettings.houghDetector = it; onRedraw()
+                })
+                list.addView(toggleRow("Deteksi Bola Longgar", "Bola tetap terbaca meski stik tidak mengarah ke bola (bisa menambah deteksi palsu)", OverlaySettings.relaxBallDetection) {
+                    OverlaySettings.relaxBallDetection = it; onRedraw()
+                })
+                list.addView(sliderRow("Kekuatan Otomatis", "Naikkan kalau tembakan kurang kuat, turunkan kalau terlalu kuat", 50, 150, (OverlaySettings.powerScale * 100).toInt(), { "$it%" }, {
+                    OverlaySettings.powerScale = it / 100f
+                }))
                 list.addView(lockedRow("Bank Shot Solver", "Hitung pantulan ke dinding meja"))
                 list.addView(lockedRow("Scratch Warning", "Peringatan jika berpotensi foul"))
                 list.addView(lockedRow("Combo & Carom Chain", "Urutan bola beruntun"))
