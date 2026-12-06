@@ -86,6 +86,14 @@ object TargetBallDetector {
     @Volatile var aimRelaxEnabled = true
 
     /**
+     * Terapkan batas longgar (suara kontur, circ, radius, warna) ke SEMUA bola, bukan hanya yang dekat
+     * sinar bidik. Tanpa ini bola yang tertimpa garis game / dekat poket hanya terbaca kalau stik
+     * diarahkan ke bola itu. Fill, sinar bebas, filter poket, dan zona bola putih TIDAK dilonggarkan.
+     * Risikonya sedikit deteksi palsu tambahan (cincin/garis).
+     */
+    @Volatile var relaxEverywhere = true
+
+    /**
      * Batas suara KHUSUS sel dekat sinar bidik (pecahan suara lingkaran penuh). Sel yang jauh dari sinar
      * tetap memakai voteMinFraction. Dipaksa 0,10..voteMinFraction. Hanya aktif kalau aimRelaxEnabled.
      */
@@ -530,7 +538,7 @@ object TargetBallDetector {
         lastVoteMinFraction = vFrac
         // Batas suara lebih rendah KHUSUS sel dekat sinar bidik (bola yang dibidik tertutup cincin ghost +
         // garis game, jadi busur konturnya sedikit). Sel yang jauh dari sinar tetap memakai voteMin.
-        val aimVoteOn = aimOn && aimRelaxEnabled
+        val aimVoteOn = (aimOn || relaxEverywhere) && aimRelaxEnabled
         val aimVoteMin = min(
             voteMin,
             (aimVoteMinFraction.coerceIn(AIM_VOTE_MIN_FRACTION_LOW, vFrac) * fullVotes).toInt()
@@ -544,10 +552,10 @@ object TargetBallDetector {
             if (v >= voteMin) {
                 candidates.add(i)
             } else if (aimVoteOn && v >= aimVoteMin &&
-                isNearAimPx(
+                (relaxEverywhere || isNearAimPx(
                     aimCueXpx, aimCueYpx, aimDx, aimDy, ballR,
                     (roiL + (i % gw) * STEP).toFloat(), (roiT + (i / gw) * STEP).toFloat()
-                )
+                ))
             ) {
                 candidates.add(i)
                 aimVoteExtra++
@@ -884,6 +892,347 @@ object TargetBallDetector {
     }
 
     // =====================================================================================
+    // DETEKTOR HOUGH RADIUS TETAP (gradien). Kandidat utama; detektor kontur di atas jadi cadangan.
+    //
+    // Kenapa: detektor kontur memakai batas foreground-vs-kain, jadi bola yang berhimpitan (rack)
+    // menyatu jadi satu gumpalan dan tepi di antara bola hilang. Di sini tepi diambil dari gradien
+    // luma, termasuk garis gelap tipis di antara bola, lalu tiap tepi memberi suara ke pusat sejauh
+    // radius bola (diketahui dari lebar meja). Bola yang berhimpitan tetap menghasilkan puncak sendiri-sendiri.
+    //
+    // Alur: luma ROI -> Sobel + voting (radius R-1, R, R+1, kedua arah gradien) -> jumlah 3x3 -> puncak lokal
+    // -> NMS (1,45R) -> uji cincin (sinar radial yang punya tepi) -> klasifikasi warna/pola (analyzeLook,
+    // yang juga menolak cincin kosong seperti ghost ring) -> filter bola putih / poket / tepi.
+    // Resolusi penuh frame (tidak setengah). Hanya membaca buffer.
+    // =====================================================================================
+
+    private const val H_EDGE_MIN = 70             // ambang |gx|+|gy| (Sobel pada luma 0-255) untuk piksel tepi
+    private const val H_PEAK_FRAC = 0.30f         // batas puncak = pecahan keliling lingkaran (2*pi*R)
+    private const val H_MIN_SEP = 1.45f           // jarak minimum antar pusat (kali R); bola bersentuhan = 2R
+    private const val H_RING_RAYS = 24
+    private const val H_RING_TOL = 2              // toleransi radius sinar (px)
+    private const val H_RING_COV_MIN = 0.70f      // pecahan sinar yang wajib punya tepi radial
+    private const val H_MAX_PEAKS = 160
+    private const val H_CUE_EXCLUDE_RADII = 1.3f
+    private const val H_POCKET_REJECT_RADII = 1.5f
+    private const val H_MARGIN_RADII = 0.4f       // pusat bola minimal sejauh ini dari tepi ROI
+    // Pada resolusi penuh, rasio putih cincin luar: solid 0,06-0,18, stripe 0,22-0,34 (diukur di rack nyata).
+    private const val H_SOLID_WHITE_MAX = 0.19f
+    private const val H_STRIPE_WHITE_MIN = 0.21f
+    private const val H_EIGHT_NUMBER_MIN = 0.45f   // bola 8: lingkaran putih bernomor mengisi >= ini dari cakram 0,55R (lubang poket ~0,27)
+    private const val H_BLACK_POCKET_RADII = 2.5f  // kandidat hitam harus sejauh ini dari poket
+    private val H_COS = FloatArray(H_RING_RAYS) { cos(2.0 * PI * it / H_RING_RAYS).toFloat() }
+    private val H_SIN = FloatArray(H_RING_RAYS) { sin(2.0 * PI * it / H_RING_RAYS).toFloat() }
+
+    /** Ringkasan pemindaian Hough terakhir, untuk teks diagnostik. */
+    @Volatile var lastHoughSummary = "-"
+
+    fun detectHough(
+        buf: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        table: TableRegion,
+        cue: CueBallState
+    ): TargetBallResult {
+        val t0 = System.nanoTime()
+        val roiL = max(2, (table.left * width).toInt())
+        val roiT = max(2, (table.top * height).toInt())
+        val roiR = min(width - 2, (table.right * width).toInt())
+        val roiB = min(height - 2, (table.bottom * height).toInt())
+        val w = roiR - roiL
+        val h = roiB - roiT
+        if (width <= 0 || height <= 0 || w < 64 || h < 64) {
+            lastHoughSummary = "ROI terlalu kecil"
+            return emptyResult(0f)
+        }
+        val ballR = BALL_TABLE_FRACTION * w
+        val radiusRel = ballR / width
+        if (ballR < 4f) {
+            lastHoughSummary = "radius bola terlalu kecil (${f1(ballR)}px)"
+            return emptyResult(radiusRel)
+        }
+        val limit = buf.limit()
+
+        // ---- 1. Luma ROI ----
+        val gray = IntArray(w * h)
+        for (y in 0 until h) {
+            val rowBase = (roiT + y) * rowStride + roiL * pixelStride
+            val o = y * w
+            for (x in 0 until w) {
+                val idx = rowBase + x * pixelStride
+                if (idx < 0 || idx + 2 >= limit) continue
+                val r = buf.get(idx).toInt() and 0xFF
+                val g = buf.get(idx + 1).toInt() and 0xFF
+                val b = buf.get(idx + 2).toInt() and 0xFF
+                gray[o + x] = (r * 77 + g * 150 + b * 29) shr 8
+            }
+        }
+
+        // ---- 2. Sobel + voting ke pusat ----
+        val acc = IntArray(w * h)
+        val radii = floatArrayOf(ballR - 1f, ballR, ballR + 1f)
+        var edgeCount = 0
+        for (y in 1 until h - 1) {
+            val o = y * w
+            for (x in 1 until w - 1) {
+                val i = o + x
+                val gx = (gray[i - w + 1] + 2 * gray[i + 1] + gray[i + w + 1]) -
+                    (gray[i - w - 1] + 2 * gray[i - 1] + gray[i + w - 1])
+                val gy = (gray[i + w - 1] + 2 * gray[i + w] + gray[i + w + 1]) -
+                    (gray[i - w - 1] + 2 * gray[i - w] + gray[i - w + 1])
+                if (abs(gx) + abs(gy) <= H_EDGE_MIN) continue
+                edgeCount++
+                val inv = (1.0 / Math.sqrt((gx * gx + gy * gy).toDouble())).toFloat()
+                val ux = gx * inv
+                val uy = gy * inv
+                for (rr in radii) {
+                    val dx = ux * rr
+                    val dy = uy * rr
+                    var cx = Math.round(x + dx)
+                    var cy = Math.round(y + dy)
+                    if (cx in 0 until w && cy in 0 until h) acc[cy * w + cx]++
+                    cx = Math.round(x - dx)
+                    cy = Math.round(y - dy)
+                    if (cx in 0 until w && cy in 0 until h) acc[cy * w + cx]++
+                }
+            }
+        }
+
+        // ---- 3. Jumlah 3x3 (pemisah) ----
+        val tmp = IntArray(w * h)
+        for (y in 0 until h) {
+            val o = y * w
+            for (x in 1 until w - 1) tmp[o + x] = acc[o + x - 1] + acc[o + x] + acc[o + x + 1]
+        }
+        val sum = IntArray(w * h)
+        for (y in 1 until h - 1) {
+            val o = y * w
+            for (x in 1 until w - 1) sum[o + x] = tmp[o + x - w] + tmp[o + x] + tmp[o + x + w]
+        }
+
+        // ---- 4. Puncak lokal (jendela 5x5) di atas batas ----
+        val peakThr = (H_PEAK_FRAC * 2f * PI.toFloat() * ballR).toInt().coerceAtLeast(8)
+        val peaks = ArrayList<IntArray>()
+        for (y in 2 until h - 2) {
+            for (x in 2 until w - 2) {
+                val v = sum[y * w + x]
+                if (v < peakThr) continue
+                var isMax = true
+                loop@ for (dy in -2..2) {
+                    for (dx in -2..2) {
+                        if (sum[(y + dy) * w + x + dx] > v) {
+                            isMax = false
+                            break@loop
+                        }
+                    }
+                }
+                if (isMax) peaks.add(intArrayOf(x, y, v))
+            }
+        }
+        peaks.sortByDescending { it[2] }
+
+        // ---- 5. NMS + uji cincin ----
+        val minSep = H_MIN_SEP * ballR
+        val kept = ArrayList<IntArray>()
+        val covs = ArrayList<Float>()
+        var checked = 0
+        for (pk in peaks) {
+            if (checked >= H_MAX_PEAKS) break
+            var close = false
+            for (k in kept) {
+                if (hypot((pk[0] - k[0]).toDouble(), (pk[1] - k[1]).toDouble()) < minSep) {
+                    close = true
+                    break
+                }
+            }
+            if (close) continue
+            checked++
+            val cov = ringCoverage(gray, w, h, pk[0], pk[1], ballR)
+            if (cov < H_RING_COV_MIN) continue
+            kept.add(pk)
+            covs.add(cov)
+        }
+
+        // ---- 6. Hue kain (modus hue, jendela +-3 derajat), sampel setiap 3 px ----
+        val hist = IntArray(360)
+        var sampled = 0
+        for (y in 0 until h step 3) {
+            for (x in 0 until w step 3) {
+                val p = readHsv(buf, (roiT + y) * rowStride + (roiL + x) * pixelStride)
+                if (p < 0) continue
+                sampled++
+                val s = (p shr 8) and 0xFF
+                val v = p and 0xFF
+                if (s >= CLOTH_SAT_MIN && v >= CLOTH_VAL_MIN) hist[p shr 16]++
+            }
+        }
+        var clothHue = -1
+        var bestSum = 0
+        for (i in 0 until 360) {
+            var s3 = 0
+            for (k in -3..3) s3 += hist[(i + k + 360) % 360]
+            if (s3 > bestSum) {
+                bestSum = s3
+                clothHue = i
+            }
+        }
+        if (clothHue < 0 || bestSum < sampled / 4) {
+            lastHoughSummary = "hue kain tidak jelas"
+            return emptyResult(radiusRel)
+        }
+
+        // ---- 7. Filter + klasifikasi warna/pola ----
+        val scan = Scan(
+            buf, width, height, rowStride, pixelStride, roiL, roiT, 0, 0, BooleanArray(0),
+            clothHue, ballR, 1f, cue.x * width, cue.y * height, FloatArray(0), false, 0f, 0f, 0
+        )
+        val cueX = cue.x * width
+        val cueY = cue.y * height
+        val midX = (roiL + roiR) * 0.5f
+        val pocketX = floatArrayOf(roiL.toFloat(), midX, roiR.toFloat(), roiL.toFloat(), midX, roiR.toFloat())
+        val pocketY = floatArrayOf(roiT.toFloat(), roiT.toFloat(), roiT.toFloat(), roiB.toFloat(), roiB.toFloat(), roiB.toFloat())
+        val cueRej = H_CUE_EXCLUDE_RADII * ballR
+        val pocketRej = H_POCKET_REJECT_RADII * ballR
+        val margin = H_MARGIN_RADII * ballR
+        val fullVotes = 2f * PI.toFloat() * ballR
+        val accepted = ArrayList<Accepted>()
+        var nearCue = 0
+        var nearPocket = 0
+        var nearEdge = 0
+        var noLook = 0
+        for (idx in kept.indices) {
+            val pk = kept[idx]
+            val fx = (roiL + pk[0]).toFloat()
+            val fy = (roiT + pk[1]).toFloat()
+            if (pk[0] < margin || pk[1] < margin || pk[0] > w - margin || pk[1] > h - margin) {
+                nearEdge++
+                continue
+            }
+            if (hypot((fx - cueX).toDouble(), (fy - cueY).toDouble()) < cueRej) {
+                nearCue++
+                continue
+            }
+            var inPocket = false
+            for (p in 0 until 6) {
+                if (hypot((fx - pocketX[p]).toDouble(), (fy - pocketY[p]).toDouble()) < pocketRej) {
+                    inPocket = true
+                    break
+                }
+            }
+            if (inPocket) {
+                nearPocket++
+                continue
+            }
+            val look = analyzeLook(scan, fx, fy, null, true, H_STRIPE_WHITE_MIN, H_SOLID_WHITE_MAX)
+            if (look == null) {
+                noLook++
+                continue
+            }
+            if (look.color == TargetBallColor.BLACK) {
+                // Lubang poket juga hitam: bola 8 sah hanya kalau punya lingkaran putih bernomor dan jauh dari poket.
+                var nearP = false
+                for (p in 0 until 6) {
+                    if (hypot((fx - pocketX[p]).toDouble(), (fy - pocketY[p]).toDouble()) < H_BLACK_POCKET_RADII * ballR) nearP = true
+                }
+                if (nearP || !blackHasNumber(scan, fx, fy)) {
+                    nearPocket++
+                    continue
+                }
+            }
+            val conf = (0.5f * covs[idx] + 0.5f * min(1f, pk[2] / fullVotes)).coerceIn(0.3f, 1f)
+            accepted.add(Accepted(fx, fy, conf, look))
+        }
+        if (accepted.size > MAX_BALLS) {
+            accepted.sortByDescending { it.confidence }
+            while (accepted.size > MAX_BALLS) accepted.removeAt(accepted.size - 1)
+        }
+        val ms = (System.nanoTime() - t0) / 1_000_000L
+        lastHoughSummary = "H tepi=$edgeCount puncak=${peaks.size} bulat=${kept.size} " +
+            "ditolak(putih=$nearCue poket=$nearPocket tepi=$nearEdge warna=$noLook) bola=${accepted.size} ${ms}ms"
+        if (accepted.isEmpty()) return emptyResult(radiusRel)
+
+        // ---- 8. Susun hasil: urut kiri ke kanan, ID internal 100 + index ----
+        val sorted = accepted.sortedWith(compareBy({ it.x }, { it.y }))
+        val balls = ArrayList<ShotGeometry.BallState>(sorted.size)
+        val appearances = LinkedHashMap<Int, TargetBallAppearance>()
+        var confSum = 0f
+        for (i in sorted.indices) {
+            val b = sorted[i]
+            val id = ID_BASE + i
+            balls.add(
+                ShotGeometry.BallState(
+                    number = id,
+                    position = ShotGeometry.Vec2(b.x / width, b.y / height),
+                    isPocketed = false
+                )
+            )
+            appearances[id] = TargetBallAppearance(
+                color = b.look.color,
+                colorArgb = b.look.argb,
+                pattern = b.look.pattern,
+                whiteRatio = b.look.whiteRatio,
+                confidence = b.confidence
+            )
+            confSum += b.confidence
+        }
+        return TargetBallResult(
+            balls = balls,
+            appearances = appearances,
+            confidence = confSum / sorted.size,
+            ballRadius = radiusRel
+        )
+    }
+
+    /** Bola 8 punya lingkaran putih bernomor di tengah; lubang poket (hitam polos) tidak. */
+    private fun blackHasNumber(sc: Scan, cx: Float, cy: Float): Boolean {
+        val r = (0.55f * sc.ballR).toInt().coerceAtLeast(2)
+        val icx = Math.round(cx)
+        val icy = Math.round(cy)
+        var white = 0
+        var total = 0
+        for (dy in -r..r) {
+            for (dx in -r..r) {
+                if (dx * dx + dy * dy > r * r) continue
+                val p = readHsv(sc.buf, (icy + dy) * sc.rowStride + (icx + dx) * sc.pixelStride)
+                if (p < 0) continue
+                total++
+                if (classify(p shr 16, (p shr 8) and 0xFF, p and 0xFF, sc.clothHue) == C_WHITE) white++
+            }
+        }
+        return total > 0 && white.toFloat() / total >= H_EIGHT_NUMBER_MIN
+    }
+
+    /** Pecahan sinar radial (dari pusat) yang menemukan tepi searah radial pada radius r +- toleransi. */
+    private fun ringCoverage(gray: IntArray, w: Int, h: Int, cx: Int, cy: Int, r: Float): Float {
+        var hit = 0
+        for (k in 0 until H_RING_RAYS) {
+            val ca = H_COS[k]
+            val sa = H_SIN[k]
+            var ok = false
+            for (dr in -H_RING_TOL..H_RING_TOL) {
+                val x = Math.round(cx + (r + dr) * ca)
+                val y = Math.round(cy + (r + dr) * sa)
+                if (x < 1 || y < 1 || x >= w - 1 || y >= h - 1) continue
+                val i = y * w + x
+                val gx = (gray[i - w + 1] + 2 * gray[i + 1] + gray[i + w + 1]) -
+                    (gray[i - w - 1] + 2 * gray[i - 1] + gray[i + w - 1])
+                val gy = (gray[i + w - 1] + 2 * gray[i + w] + gray[i + w + 1]) -
+                    (gray[i - w - 1] + 2 * gray[i - w] + gray[i - w + 1])
+                if (abs(gx) + abs(gy) > H_EDGE_MIN) {
+                    val g = Math.sqrt((gx * gx + gy * gy).toDouble()).toFloat() + 1e-6f
+                    if (abs((gx * ca + gy * sa) / g) > 0.6f) {
+                        ok = true
+                        break
+                    }
+                }
+            }
+            if (ok) hit++
+        }
+        return hit.toFloat() / H_RING_RAYS
+    }
+
+    // =====================================================================================
     // Warna dan pola dari distribusi piksel
     // =====================================================================================
 
@@ -892,7 +1241,9 @@ object TargetBallDetector {
         cxp: Float,
         cyp: Float,
         dl: DiagLog? = null,
-        relaxColor: Boolean = false
+        relaxColor: Boolean = false,
+        stripeMin: Float = STRIPE_WHITE_MIN,
+        solidMax: Float = SOLID_WHITE_MAX
     ): Look? {
         val ballR = sc.ballR
         val ix = Math.round(cxp)
@@ -1032,8 +1383,8 @@ object TargetBallDetector {
         val otherF = counts[C_OTHER] / bodyF
         val pattern = when {
             colorCls != C_BLACK && otherF > UNKNOWN_FRACTION_MAX -> TargetBallPattern.UNKNOWN
-            whiteRatio >= STRIPE_WHITE_MIN -> TargetBallPattern.STRIPE
-            whiteRatio <= SOLID_WHITE_MAX -> TargetBallPattern.SOLID
+            whiteRatio >= stripeMin -> TargetBallPattern.STRIPE
+            whiteRatio <= solidMax -> TargetBallPattern.SOLID
             else -> TargetBallPattern.UNKNOWN
         }
 
@@ -1133,6 +1484,7 @@ object TargetBallDetector {
     }
 
     private fun isNearAim(sc: Scan, x: Float, y: Float): Boolean {
+        if (relaxEverywhere) return true
         if (!sc.aimActive) return false
         return isNearAimPx(sc.cueX, sc.cueY, sc.aimDx, sc.aimDy, sc.ballR, x, y)
     }
