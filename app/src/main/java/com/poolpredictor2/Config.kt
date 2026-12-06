@@ -53,7 +53,7 @@ object Config {
     const val CUE_HOLD_MS = 800L
 
     // Bola target: jumlah gagal berturut-turut sebelum hasil target dilepas
-    const val TARGET_MISS_LIMIT = 3
+    const val TARGET_MISS_LIMIT = 12   // x TARGET_DETECT_INTERVAL_MS (120 ms): bola tidak langsung hilang saat deteksi berkedip
 
     // Temporal tracker bola target: tahan maksimal 3 frame / 250ms sebelum benar-benar hilang
     const val TARGET_TRACK_HOLD_FRAMES = 3
