@@ -908,6 +908,7 @@ object TargetBallDetector {
     private const val H_EDGE_MIN = 70             // ambang |gx|+|gy| (Sobel pada luma 0-255) untuk piksel tepi
     private const val H_PEAK_FRAC = 0.30f         // batas puncak = pecahan keliling lingkaran (2*pi*R)
     private const val H_MIN_SEP = 1.45f           // jarak minimum antar pusat (kali R); bola bersentuhan = 2R
+    private const val H_FLAT_SKIP = 12            // |dx|+|dy| tengah di bawah ini = piksel rata, lewati Sobel
     private const val H_RING_RAYS = 24
     private const val H_RING_TOL = 2              // toleransi radius sinar (px)
     private const val H_RING_COV_MIN = 0.70f      // pecahan sinar yang wajib punya tepi radial
@@ -926,7 +927,26 @@ object TargetBallDetector {
     /** Ringkasan pemindaian Hough terakhir, untuk teks diagnostik. */
     @Volatile var lastHoughSummary = "-"
 
+    // Buffer kerja dipakai ulang antar-pemanggilan (hindari alokasi ~5 MB per deteksi yang memicu GC dan patah-patah).
+    private val houghLock = Any()
+    private var hGray = IntArray(0)
+    private var hAcc = IntArray(0)
+    private var hTmp = IntArray(0)
+    private var hSum = IntArray(0)
+
     fun detectHough(
+        buf: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        table: TableRegion,
+        cue: CueBallState
+    ): TargetBallResult = synchronized(houghLock) {
+        detectHoughLocked(buf, width, height, rowStride, pixelStride, table, cue)
+    }
+
+    private fun detectHoughLocked(
         buf: ByteBuffer,
         width: Int,
         height: Int,
@@ -955,7 +975,13 @@ object TargetBallDetector {
         val limit = buf.limit()
 
         // ---- 1. Luma ROI ----
-        val gray = IntArray(w * h)
+        if (hGray.size != w * h) {
+            hGray = IntArray(w * h)
+            hAcc = IntArray(w * h)
+            hTmp = IntArray(w * h)
+            hSum = IntArray(w * h)
+        }
+        val gray = hGray
         for (y in 0 until h) {
             val rowBase = (roiT + y) * rowStride + roiL * pixelStride
             val o = y * w
@@ -970,13 +996,16 @@ object TargetBallDetector {
         }
 
         // ---- 2. Sobel + voting ke pusat ----
-        val acc = IntArray(w * h)
+        val acc = hAcc
+        java.util.Arrays.fill(acc, 0)
         val radii = floatArrayOf(ballR - 1f, ballR, ballR + 1f)
         var edgeCount = 0
         for (y in 1 until h - 1) {
             val o = y * w
             for (x in 1 until w - 1) {
                 val i = o + x
+                // Jalur cepat: daerah rata (kain) dilewati sebelum menghitung Sobel penuh.
+                if (abs(gray[i + 1] - gray[i - 1]) + abs(gray[i + w] - gray[i - w]) < H_FLAT_SKIP) continue
                 val gx = (gray[i - w + 1] + 2 * gray[i + 1] + gray[i + w + 1]) -
                     (gray[i - w - 1] + 2 * gray[i - 1] + gray[i + w - 1])
                 val gy = (gray[i + w - 1] + 2 * gray[i + w] + gray[i + w + 1]) -
@@ -1000,12 +1029,13 @@ object TargetBallDetector {
         }
 
         // ---- 3. Jumlah 3x3 (pemisah) ----
-        val tmp = IntArray(w * h)
+        val tmp = hTmp
         for (y in 0 until h) {
             val o = y * w
             for (x in 1 until w - 1) tmp[o + x] = acc[o + x - 1] + acc[o + x] + acc[o + x + 1]
         }
-        val sum = IntArray(w * h)
+        val sum = hSum
+        java.util.Arrays.fill(sum, 0)
         for (y in 1 until h - 1) {
             val o = y * w
             for (x in 1 until w - 1) sum[o + x] = tmp[o + x - w] + tmp[o + x] + tmp[o + x + w]
@@ -1130,12 +1160,14 @@ object TargetBallDetector {
                 continue
             }
             if (look.color == TargetBallColor.BLACK) {
-                // Lubang poket juga hitam: bola 8 sah hanya kalau punya lingkaran putih bernomor dan jauh dari poket.
+                // Lubang poket juga hitam. Bola 8 kadang menghadapkan nomornya ke belakang (hitam polos), jadi
+                // yang dipakai hanya jarak ke poket: kandidat hitam dekat poket ditolak, di tengah meja diterima.
+                // Dekat poket (< 2,5R) tetap boleh kalau lingkaran putih bernomornya terlihat jelas.
                 var nearP = false
                 for (p in 0 until 6) {
                     if (hypot((fx - pocketX[p]).toDouble(), (fy - pocketY[p]).toDouble()) < H_BLACK_POCKET_RADII * ballR) nearP = true
                 }
-                if (nearP || !blackHasNumber(scan, fx, fy)) {
+                if (nearP && !blackHasNumber(scan, fx, fy)) {
                     nearPocket++
                     continue
                 }
