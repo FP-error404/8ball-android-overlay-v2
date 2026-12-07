@@ -655,7 +655,13 @@ class PredictorService : Service() {
                     cueNs = SystemClock.elapsedRealtimeNanos() - cStart
 
                     if (cue != null) {
-                        if (uptime - lastTargetTime >= TARGET_DETECT_INTERVAL_MS && !targetBusy.get()) {
+                        // Detektor Hough lebih berat; saat keputusan sudah terkunci (meja diam) cukup lebih jarang.
+                        val targetInterval = if (OverlaySettings.houghDetector && lockedShot != null) {
+                            TARGET_DETECT_INTERVAL_LOCKED_MS
+                        } else {
+                            TARGET_DETECT_INTERVAL_MS
+                        }
+                        if (uptime - lastTargetTime >= targetInterval && !targetBusy.get()) {
                             lastTargetTime = uptime
                             submitTargetDetection(
                                 plane.buffer, img.width, img.height,
@@ -1608,6 +1614,10 @@ class PredictorService : Service() {
         val rw = realW
         val rh = realH
         if (targets == null || targets.balls.isEmpty() || rw <= 0 || rh <= 0) {
+            // Target hilang (tracker sudah menahan beberapa saat): keputusan lama tidak boleh dipakai lagi.
+            if (lockedShot != null) Log.i(TAG_AP, "keputusan terkunci dilepas: bola target hilang")
+            lockedShot = null
+            lockedMissingSinceMs = 0L
             plannerBest = null
             plannerStableSinceMs = 0L
             plannerLegal = emptySet()
@@ -1836,6 +1846,7 @@ class PredictorService : Service() {
                 "error ${"%.1f".format(err)} derajat, ${px.toInt()}px pada jarak ${swipe.radius.toInt()}px, $gainTxt, percobaan ${aimController.attemptsUsed}"
             )
         } else {
+            aimController.refundAttempt()   // swipe ditolak sistem: jangan habiskan jatah percobaan
             apReport("swipe bidikan DITOLAK sistem", "lihat Logcat tag GestureExecutor")
         }
     }
@@ -2438,7 +2449,8 @@ class PredictorService : Service() {
 
         /** Rekomendasi planner: bola putih -> ghost ball, bola target -> poket (garis putus-putus emas). */
         private fun drawBestShot(canvas: Canvas) {
-            val plan = plannerBest ?: return
+            // Hanya keputusan yang sudah TERKUNCI yang digambar (bukan calon yang masih berganti-ganti).
+            val plan = lockedShot ?: return
             if (SystemClock.uptimeMillis() - plannerUpdatedMs > 800L) return
             getLocationOnScreen(locOnScreen)
             val ox = locOnScreen[0]
@@ -2589,6 +2601,7 @@ class PredictorService : Service() {
     companion object {
         private const val COORD_LOG_TAG = "PP2_COORD"
         private const val TARGET_DETECT_INTERVAL_MS = 120L
+        private const val TARGET_DETECT_INTERVAL_LOCKED_MS = 360L
         // Umur maksimum data "segar" (ms). Longgar dulu; kalau Logcat/status layar menunjukkan data
         // masih sering dianggap basi, naikkan lagi, kalau tembakan terlalu cepat atau basi, turunkan.
         private const val AUTO_PLAY_CUE_MAX_AGE_MS = 500L
