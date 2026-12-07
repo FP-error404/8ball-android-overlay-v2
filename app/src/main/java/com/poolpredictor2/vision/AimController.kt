@@ -52,6 +52,11 @@ class AimController {
 
     val attemptsUsed: Int get() = attempts
 
+    /** Kembalikan satu percobaan (swipe ditolak sistem sehingga tidak benar-benar terjadi). */
+    fun refundAttempt() {
+        if (attempts > 0) attempts--
+    }
+
     /** Swipe berikutnya untuk memperkecil error (derajat, bertanda), atau null kalau menyerah. */
     fun nextMove(errorDeg: Float, radiusPx: Float): Move? {
         if (gaveUp || radiusPx < 1f) return null
