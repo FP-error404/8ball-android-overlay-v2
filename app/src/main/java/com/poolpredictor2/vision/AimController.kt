@@ -128,8 +128,15 @@ class AimController {
 
     /** Laporkan hasil swipe: perubahan sudut bidik (derajat, bertanda) setelah swipe selesai dan settle. */
     fun onResult(move: Move, deltaDeg: Float) {
-        if (abs(move.px) < 1f || move.radiusPx < 1f) return
+        // Jangan latih estimator dari hasil tidak finite, swipe nyaris nol, atau respons
+        // yang terlalu besar untuk dianggap sebagai satu pengukuran settle yang bersih.
+        if (!move.px.isFinite() || !move.radiusPx.isFinite() || !deltaDeg.isFinite()) return
+        if (abs(move.px) < MIN_SAMPLE_PX || move.radiusPx < MIN_SAMPLE_RADIUS_PX) return
+        if (abs(deltaDeg) > MAX_SAMPLE_DELTA_DEG) return
+
         val x = move.px / move.radiusPx
+        if (!x.isFinite() || abs(x) < MIN_SAMPLE_RAD) return
+
         val est = estimators.getValue(move.zone)
         val known = gainFor(move.zone)
         if (known.isNaN()) {
@@ -137,15 +144,15 @@ class AimController {
                 failedProbes++
                 if (failedProbes >= 2) gaveUp = true
             } else {
-                est.add(x, deltaDeg)
+                val measuredGain = deltaDeg / x
+                if (measuredGain.isFinite() && abs(measuredGain) in GAIN_MIN..GAIN_MAX) {
+                    est.add(x, deltaDeg)
+                }
             }
         } else if (abs(deltaDeg) >= SMALL_DELTA_DEG) {
             val ratio = (deltaDeg / x) / known
-            if (ratio in 0.4f..2.5f) {
-                est.add(x, deltaDeg)
-            } else {
-                // Gain berubah drastis (atau zona ini beda dari tebakan pinjaman): percayai pengukuran terbaru.
-                est.clear()
+            // Sampel yang jauh dari model dianggap noise/gerakan belum settle; jangan reset model.
+            if (ratio.isFinite() && ratio in MIN_GAIN_RATIO..MAX_GAIN_RATIO) {
                 est.add(x, deltaDeg)
             }
         }
@@ -166,5 +173,11 @@ class AimController {
         const val GAIN_MAX = 250f
         const val NO_EFFECT_DEG = 0.15f
         const val SMALL_DELTA_DEG = 0.4f
+        const val MIN_SAMPLE_PX = 2f
+        const val MIN_SAMPLE_RADIUS_PX = 8f
+        const val MIN_SAMPLE_RAD = 0.003f
+        const val MAX_SAMPLE_DELTA_DEG = 18f
+        const val MIN_GAIN_RATIO = 0.65f
+        const val MAX_GAIN_RATIO = 1.55f
     }
 }

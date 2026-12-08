@@ -20,7 +20,8 @@ class TargetBallTracker {
         var appearance: TargetBallAppearance?,
         var isPocketed: Boolean = false,
         var missedFrames: Int = 0,
-        var lastSeenMs: Long = 0L
+        var lastSeenMs: Long = 0L,
+        var observedThisFrame: Boolean = false
     )
 
     private val tracks = mutableListOf<TrackedBall>()
@@ -33,8 +34,13 @@ class TargetBallTracker {
 
     fun update(
         result: TargetBallResult?,
+        frameWidth: Int,
+        frameHeight: Int,
         nowMs: Long = SystemClock.elapsedRealtime()
     ): TargetBallResult {
+        require(frameWidth > 0 && frameHeight > 0) { "Frame dimensions must be positive" }
+        // Reset observasi sebelum mencocokkan deteksi frame terbaru.
+        tracks.forEach { it.observedThisFrame = false }
         val rawBalls = result?.balls.orEmpty()
         val rawAppearances = result?.appearances.orEmpty()
         val baseRadius = (result?.ballRadius ?: 0f).coerceAtLeast(0f)
@@ -42,10 +48,11 @@ class TargetBallTracker {
         val matchedIds = mutableSetOf<Int>()
 
         for (ball in rawBalls) {
-            val r = if (baseRadius > 0f) baseRadius else 0.015f
-            val matchThreshold = (2f * r).coerceAtLeast(0.008f)
+            // Posisi detector normalized, tetapi semua metrik jarak/radius dihitung dalam PIXEL.
+            val rPx = (if (baseRadius > 0f) baseRadius else 0.015f) * frameWidth
+            val matchThresholdPx = (2f * rPx).coerceAtLeast(1f)
             var bestTrack: TrackedBall? = null
-            var bestDist = matchThreshold
+            var bestDistPx = matchThresholdPx
 
             val app = rawAppearances[ball.number]
 
@@ -55,11 +62,11 @@ class TargetBallTracker {
                 // Jarak tetap menjadi gate utama. Jika detector memberi informasi
                 // visual yang cukup, warna/pola dipakai sebagai tie-breaker supaya
                 // dua bola yang berdekatan tidak mudah tertukar saat satu frame noisy.
-                val dist = hypot(
-                    (ball.position.x - track.x).toDouble(),
-                    (ball.position.y - track.y).toDouble()
+                val distPx = hypot(
+                    ((ball.position.x - track.x) * frameWidth).toDouble(),
+                    ((ball.position.y - track.y) * frameHeight).toDouble()
                 ).toFloat()
-                if (dist >= bestDist) continue
+                if (distPx >= bestDistPx) continue
 
                 val visualMismatch = when {
                     track.appearance == null || app == null -> false
@@ -73,7 +80,7 @@ class TargetBallTracker {
                 }
 
                 if (!visualMismatch || bestTrack == null) {
-                    bestDist = dist
+                    bestDistPx = distPx
                     bestTrack = track
                 }
             }
@@ -81,15 +88,16 @@ class TargetBallTracker {
             if (bestTrack != null) {
                 // Deadband: getaran deteksi yang kecil tidak boleh menggeser bola, kalau tidak
                 // arah garis target ikut bergoyang walau tidak ada yang disentuh.
-                val moved = hypot(
-                    (ball.position.x - bestTrack.x).toDouble(),
-                    (ball.position.y - bestTrack.y).toDouble()
+                val movedPx = hypot(
+                    ((ball.position.x - bestTrack.x) * frameWidth).toDouble(),
+                    ((ball.position.y - bestTrack.y) * frameHeight).toDouble()
                 ).toFloat()
-                if (moved > 0.25f * r) {
+                if (movedPx > 0.25f * rPx) {
                     bestTrack.x = ball.position.x
                     bestTrack.y = ball.position.y
                 }
-                bestTrack.radius = r
+                bestTrack.radius = rPx / frameWidth
+                bestTrack.observedThisFrame = true
                 bestTrack.appearance = app ?: bestTrack.appearance
                 bestTrack.isPocketed = ball.isPocketed
                 bestTrack.missedFrames = 0
@@ -102,11 +110,12 @@ class TargetBallTracker {
                         id = id,
                         x = ball.position.x,
                         y = ball.position.y,
-                        radius = r,
+                        radius = rPx / frameWidth,
                         appearance = app,
                         isPocketed = ball.isPocketed,
                         missedFrames = 0,
-                        lastSeenMs = nowMs
+                        lastSeenMs = nowMs,
+                        observedThisFrame = true
                     )
                 )
                 matchedIds.add(id)
@@ -129,6 +138,7 @@ class TargetBallTracker {
 
         val sorted = tracks.sortedWith(compareBy({ it.x }, { it.y }))
         val outBalls = ArrayList<ShotGeometry.BallState>(sorted.size)
+        val outObservations = ArrayList<TrackObservation>(sorted.size)
         val outAppearances = LinkedHashMap<Int, TargetBallAppearance>()
         var confSum = 0f
         var confCount = 0
@@ -145,6 +155,7 @@ class TargetBallTracker {
                     isPocketed = t.isPocketed
                 )
             )
+            outObservations.add(TrackObservation(internalId, t.observedThisFrame))
             t.appearance?.let {
                 outAppearances[internalId] = it
                 confSum += it.confidence
@@ -163,7 +174,8 @@ class TargetBallTracker {
             balls = outBalls,
             appearances = outAppearances,
             confidence = avgConf,
-            ballRadius = outRadius
+            ballRadius = outRadius,
+            observations = outObservations
         )
     }
 }

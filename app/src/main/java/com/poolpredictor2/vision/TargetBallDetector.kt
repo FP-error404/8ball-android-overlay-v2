@@ -43,11 +43,19 @@ data class TargetBallAppearance(
  * confidence  : rata-rata keyakinan semua bola (0 jika tidak ada bola).
  * ballRadius  : radius bola relatif terhadap LEBAR frame (konvensi sama dengan CueBallState.radius).
  */
+data class TrackObservation(
+    val ballNumber: Int,
+    /** true jika track ini dicocokkan/dibuat dari deteksi mentah pada frame saat ini. */
+    val observedThisFrame: Boolean
+)
+
 data class TargetBallResult(
     val balls: List<ShotGeometry.BallState>,
     val appearances: Map<Int, TargetBallAppearance>,
     val confidence: Float,
-    val ballRadius: Float
+    val ballRadius: Float,
+    /** Metadata per track; bola yang hanya di-hold bernilai observedThisFrame=false. */
+    val observations: List<TrackObservation> = emptyList()
 )
 
 /**
