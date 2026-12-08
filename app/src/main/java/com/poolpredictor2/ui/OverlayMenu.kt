@@ -730,7 +730,10 @@ class OverlayMenu(
                 list.addView(toggleRow("Long Line / Full Guideline", "Garis dari bola putih", OverlaySettings.longGuideline) {
                     OverlaySettings.longGuideline = it; onRedraw()
                 })
-                list.addView(toggleRow("Ghost Ball / Prediction", "Cincin ghost ball & garis bola target", OverlaySettings.ghostBall) {
+                list.addView(toggleRow("Lingkaran Ghost", "Gambar lingkaran transparan ghost ball (mati = lebih bersih)", OverlaySettings.ghostCircle) {
+                    OverlaySettings.ghostCircle = it; onRedraw()
+                })
+                list.addView(toggleRow("Ghost Ball / Prediction", "Garis bola target & penanda ujungnya", OverlaySettings.ghostBall) {
                     OverlaySettings.ghostBall = it; onRedraw()
                 })
                 list.addView(toggleRow("Best Shot Solver", "Gambar rekomendasi tembakan terbaik (garis emas)", OverlaySettings.bestShot) {

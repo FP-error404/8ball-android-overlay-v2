@@ -7,7 +7,8 @@ package com.poolpredictor2.ui
 object OverlaySettings {
     // Aiming
     @Volatile var longGuideline = true     // garis dari bola putih
-    @Volatile var ghostBall = true         // cincin ghost ball + garis bola target
+    @Volatile var ghostBall = true         // garis bola target (dan penanda ujungnya)
+    @Volatile var ghostCircle = false      // lingkaran transparan ghost ball (default mati: bikin ramai dan ikut tertangkap capture)
 
     // Power & Spin
     @Volatile var cuePower = 0.72f         // 0.05 .. 1.0
