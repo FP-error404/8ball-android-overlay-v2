@@ -25,9 +25,21 @@ object OverlaySettings {
     // Auto Play: posisi bar power di game (pecahan ukuran layar penuh) dan opsi
     @Volatile var powerBarX = 0.080f           // tengah bar power (kiri layar)
     @Volatile var powerBarStartY = 0.38f       // titik pegangan stik (atas bar)
+        set(value) {
+            if (value.isFinite() && value in 0f..1f && value < powerBarFullY) field = value
+        }
     @Volatile var powerBarFullY = 0.82f        // titik tarik untuk power 100% (bawah bar)
+        set(value) {
+            if (value.isFinite() && value in 0f..1f && value > powerBarStartY) field = value
+        }
     @Volatile var showPowerBarMarkers = false  // gambar penanda titik swipe supaya bisa disetel
     @Volatile var autoPlayPocketOnly = false   // true = hanya tembak kalau prediksi masuk poket
+
+    /** Kontrak koordinat power bar; urutan vertikal harus selalu start lalu full. */
+    fun isPowerBarConfigValid(): Boolean =
+        powerBarStartY.isFinite() && powerBarFullY.isFinite() &&
+            powerBarStartY in 0f..1f && powerBarFullY in 0f..1f &&
+            powerBarFullY > powerBarStartY
 
     // Planner & aturan
     @Volatile var bestShot = true              // gambar rekomendasi tembakan terbaik (emas)
