@@ -29,6 +29,9 @@ object ShotGeometry {
      */
     private const val POCKET_RELEASE_FACTOR = 1.15f
 
+    /** Toleransi serempet (kali 2R) saat ujung garis game dipakai sebagai wasit. */
+    private const val GAME_LINE_GRAZE_FACTOR = 1.25f
+
     /**
      * Garis 2 memantul di HIDUNG CUSHION, bukan di tepi kotak ROI. Kotak ROI (TableBounds, tidak diubah)
      * mencakup pita cushion: terukur 14-15 px dari tepi ROI ke hidung cushion di keempat sisi (1,3R).
@@ -114,7 +117,12 @@ object ShotGeometry {
         targetDirOverride: Vec2? = null,
         targetDirOverrideAt: Vec2? = null,
         // Poket yang menarik garis di frame sebelumnya (histeresis magnet poket); null = tidak ada.
-        snapHoldPocket: Vec2? = null
+        snapHoldPocket: Vec2? = null,
+        // Jarak dari pusat bola putih sampai UJUNG garis putih bawaan game (px, koordinat yang sama dengan bola).
+        // Ujung itu adalah titik tabrakan pertama menurut game. Kalau diberikan, bola yang dikenai dipilih
+        // yang tabrakannya paling dekat dengan ujung garis itu (toleransi serempet dilonggarkan), jadi
+        // serempetan tipis (selisih 1-3 px) tidak lagi lolos ke bola di belakangnya.
+        gameLineLength: Float? = null
     ): ShotPredictionResult {
         // Buang bola hantu di posisi bola putih (bola putih ikut terdeteksi sebagai bola target) supaya
         // garis pantul tidak menabrak/membelok di bola putih.
@@ -130,18 +138,42 @@ object ShotGeometry {
 
         var closestHitDist = Float.MAX_VALUE
         var hitTargetBall: BallState? = null
-        for (ball in balls) {
-            if (ball.isPocketed || ball.number == 0) continue
-            val toBall = ball.position - cueBall.position
-            val projection = toBall.dot(aimDir)
-            if (projection <= 0f) continue
-            val perpendicularSq = max(0f, toBall.dot(toBall) - projection * projection)
-            if (perpendicularSq >= collisionRadius * collisionRadius) continue
-            val offset = sqrt(collisionRadius * collisionRadius - perpendicularSq)
-            val hitDistance = projection - offset
-            if (hitDistance > 0f && hitDistance < closestHitDist) {
-                closestHitDist = hitDistance
-                hitTargetBall = ball
+        if (gameLineLength != null && gameLineLength > 0f) {
+            // Wasit = ujung garis game: ambil bola dengan jarak tabrakan terdekat ke ujung garis (maks 3R selisih).
+            val tolerantSq = (collisionRadius * GAME_LINE_GRAZE_FACTOR) * (collisionRadius * GAME_LINE_GRAZE_FACTOR)
+            var bestGap = ballRadius * 3f
+            for (ball in balls) {
+                if (ball.isPocketed || ball.number == 0) continue
+                val toBall = ball.position - cueBall.position
+                val projection = toBall.dot(aimDir)
+                if (projection <= 0f) continue
+                val perpendicularSq = max(0f, toBall.dot(toBall) - projection * projection)
+                if (perpendicularSq >= tolerantSq) continue
+                val offset = sqrt(max(0f, collisionRadius * collisionRadius - perpendicularSq))
+                val hitDistance = projection - offset
+                if (hitDistance <= 0f) continue
+                val gap = kotlin.math.abs(hitDistance - gameLineLength)
+                if (gap < bestGap) {
+                    bestGap = gap
+                    closestHitDist = hitDistance
+                    hitTargetBall = ball
+                }
+            }
+        }
+        if (hitTargetBall == null) {
+            for (ball in balls) {
+                if (ball.isPocketed || ball.number == 0) continue
+                val toBall = ball.position - cueBall.position
+                val projection = toBall.dot(aimDir)
+                if (projection <= 0f) continue
+                val perpendicularSq = max(0f, toBall.dot(toBall) - projection * projection)
+                if (perpendicularSq >= collisionRadius * collisionRadius) continue
+                val offset = sqrt(collisionRadius * collisionRadius - perpendicularSq)
+                val hitDistance = projection - offset
+                if (hitDistance > 0f && hitDistance < closestHitDist) {
+                    closestHitDist = hitDistance
+                    hitTargetBall = ball
+                }
             }
         }
 
