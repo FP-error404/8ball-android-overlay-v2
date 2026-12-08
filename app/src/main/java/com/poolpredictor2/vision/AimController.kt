@@ -4,116 +4,167 @@ import kotlin.math.abs
 import kotlin.math.sign
 
 /**
- * Kontrol loop-tertutup untuk memutar bidikan lewat swipe di meja.
+ * Kontrol loop-tertutup untuk memutar bidikan lewat swipe singgung di meja.
  *
- * Model: di 8 Ball Pool bidikan berputar mengikuti jari yang bergerak MELINGKARI bola putih, dan makin
- * jauh jari dari bola putih makin halus putarannya (perubahan sudut ~ gerak tegak lurus / jarak).
- * Karena itu swipe dibuat singgung (tangensial) pada jarak tertentu dari bola putih, dan gain dihitung
- * ternormalisasi: derajat per radian sudut jari (= derajat per (px / jarak)). Gain sebesar ~57 berarti
- * bidikan mengikuti jari 1:1. Gain tidak lagi bergantung pada titik awal swipe, yang dulu membuat
- * geseran kadang pelan dan kadang kencang.
+ * Model: bidikan berputar mengikuti jari yang bergerak MELINGKARI bola putih; perubahan sudut ~ gerak
+ * tegak lurus / jarak jari dari bola putih. Gain dihitung per radian sudut jari (derajat / (px / jarak)).
  *
- * Gain dipelajari saat jalan: swipe percobaan kecil, ukur perubahan sudut, lalu koreksi bertahap dengan
- * redaman dan batas langkah (kecil dulu, dibesarkan setelah gain terbukti konsisten).
+ * Dua zona supaya cepat DAN halus:
+ *  - COARSE: jari dekat bola putih (radius kecil), satu swipe pendek memutar belasan derajat. Dipakai
+ *    saat error besar.
+ *  - FINE: jari jauh dari bola putih (radius besar), putaran per px kecil. Dipakai saat error kecil.
+ *
+ * Gain tiap zona ditaksir dengan kuadrat terkecil berbobot (swipe besar lebih menentukan), bukan
+ * rata-rata bergerak, jadi tidak terpengaruh satu pengukuran yang goyang. Zona yang belum punya data
+ * meminjam gain zona lain (model sudut), lalu dikoreksi setelah diukur sendiri. Redaman diperkecil
+ * setiap kali error berbalik tanda (tanda overshoot).
  *
  * Tidak menyentuh Android; hanya dipanggil dari thread capture.
  */
 class AimController {
 
+    enum class Zone { COARSE, FINE }
+
     /** px bertanda sepanjang garis singgung (positif = menambah sudut layar), pada jarak [radiusPx] dari bola putih. */
-    data class Move(val px: Float, val radiusPx: Float)
+    data class Move(val px: Float, val radiusPx: Float, val zone: Zone)
+
+    private class GainEstimator {
+        private var sxy = 0f
+        private var sxx = 0f
+        var samples = 0
+            private set
+
+        val gain: Float get() = if (sxx > 1e-6f) sxy / sxx else Float.NaN
+
+        fun add(fingerRad: Float, deltaDeg: Float) {
+            sxy = sxy * DECAY + fingerRad * deltaDeg
+            sxx = sxx * DECAY + fingerRad * fingerRad
+            samples++
+        }
+
+        fun clear() {
+            sxy = 0f
+            sxx = 0f
+            samples = 0
+        }
+    }
 
     var gaveUp: Boolean = false
         private set
 
-    /** Derajat per radian jari, bertanda; NaN = belum dipelajari. */
-    var gain: Float = Float.NaN
-        private set
-
+    private val estimators = mapOf(Zone.COARSE to GainEstimator(), Zone.FINE to GainEstimator())
     private var attempts = 0
     private var failedProbes = 0
-    private var consistent = 0
+    private var flips = 0
+    private var lastError = Float.NaN
+    private var lastZone = Zone.FINE
+
+    /** Gain zona terakhir yang dipakai (derajat per radian jari), NaN bila belum dipelajari; untuk tampilan. */
+    val gain: Float get() = gainFor(lastZone)
+
+    val attemptsUsed: Int get() = attempts
 
     /** Mulai bidikan baru: hitung ulang percobaan, tetap ingat gain yang sudah dipelajari. */
     fun startNewAim() {
         attempts = 0
         failedProbes = 0
+        flips = 0
+        lastError = Float.NaN
         gaveUp = false
     }
 
     /** Hapus semua yang dipelajari (misal setelah ganti sensitivitas di game). */
     fun forget() {
-        gain = Float.NaN
-        attempts = 0
-        failedProbes = 0
-        consistent = 0
-        gaveUp = false
+        estimators.values.forEach { it.clear() }
+        startNewAim()
     }
-
-    val attemptsUsed: Int get() = attempts
 
     /** Kembalikan satu percobaan (swipe ditolak sistem sehingga tidak benar-benar terjadi). */
     fun refundAttempt() {
         if (attempts > 0) attempts--
     }
 
+    private fun gainFor(zone: Zone): Float {
+        val own = estimators.getValue(zone).gain
+        val g = if (own.isFinite()) {
+            own
+        } else {
+            estimators.getValue(if (zone == Zone.COARSE) Zone.FINE else Zone.COARSE).gain
+        }
+        return if (g.isFinite() && g != 0f) sign(g) * abs(g).coerceIn(GAIN_MIN, GAIN_MAX) else Float.NaN
+    }
+
     /** Swipe berikutnya untuk memperkecil error (derajat, bertanda), atau null kalau menyerah. */
-    fun nextMove(errorDeg: Float, radiusPx: Float): Move? {
+    fun nextMove(errorDeg: Float, radiusPx: Float, zone: Zone): Move? {
         if (gaveUp || radiusPx < 1f) return null
         if (attempts >= MAX_ATTEMPTS) {
             gaveUp = true
             return null
         }
         attempts++
-        val fingerRad = if (gain.isNaN()) {
+        lastZone = zone
+        if (lastError.isFinite() && errorDeg * lastError < 0f && abs(errorDeg) > 0.5f) flips++
+        lastError = errorDeg
+
+        val g = gainFor(zone)
+        val fingerRad = if (g.isNaN()) {
             PROBE_RAD
         } else {
-            val cap = if (consistent >= 2) STEP_CAP_CONFIRMED_DEG else STEP_CAP_DEG
-            val wantDeg = (errorDeg * DAMPING).coerceIn(-cap, cap)
-            wantDeg / gain
+            val own = estimators.getValue(zone).samples
+            val cap = when (zone) {
+                Zone.COARSE -> if (own >= 2) COARSE_CAP_CONFIRMED_DEG else COARSE_CAP_DEG
+                Zone.FINE -> FINE_CAP_DEG
+            }
+            val base = if (zone == Zone.COARSE) COARSE_DAMPING else FINE_DAMPING
+            var damp = base
+            repeat(flips) { damp *= FLIP_DAMPING }
+            val wantDeg = (errorDeg * damp.coerceAtLeast(0.25f)).coerceIn(-cap, cap)
+            wantDeg / g
         }
         var px = fingerRad * radiusPx
         if (abs(px) < MIN_PX) px = MIN_PX * (if (px >= 0f) 1f else -1f)
-        return Move(px, radiusPx)
+        return Move(px, radiusPx, zone)
     }
 
     /** Laporkan hasil swipe: perubahan sudut bidik (derajat, bertanda) setelah swipe selesai dan settle. */
     fun onResult(move: Move, deltaDeg: Float) {
         if (abs(move.px) < 1f || move.radiusPx < 1f) return
-        val measured = deltaDeg / (move.px / move.radiusPx)
-        if (gain.isNaN()) {
+        val x = move.px / move.radiusPx
+        val est = estimators.getValue(move.zone)
+        val known = gainFor(move.zone)
+        if (known.isNaN()) {
             if (abs(deltaDeg) < NO_EFFECT_DEG) {
                 failedProbes++
                 if (failedProbes >= 2) gaveUp = true
             } else {
-                gain = clampGain(measured)
-                consistent = 1
+                est.add(x, deltaDeg)
             }
         } else if (abs(deltaDeg) >= SMALL_DELTA_DEG) {
-            val ratio = measured / gain
-            if (ratio in 0.5f..2.0f) {
-                gain = clampGain(0.6f * gain + 0.4f * measured)
-                consistent++
+            val ratio = (deltaDeg / x) / known
+            if (ratio in 0.4f..2.5f) {
+                est.add(x, deltaDeg)
             } else {
-                // Gain berubah drastis: percayai ukuran terbaru, dan kecilkan langkah lagi sampai terbukti.
-                gain = clampGain(measured)
-                consistent = 0
+                // Gain berubah drastis (atau zona ini beda dari tebakan pinjaman): percayai pengukuran terbaru.
+                est.clear()
+                est.add(x, deltaDeg)
             }
         }
     }
 
-    private fun clampGain(g: Float): Float = sign(g) * abs(g).coerceIn(GAIN_MIN, GAIN_MAX)
-
     private companion object {
+        const val DECAY = 0.75f
         const val MAX_ATTEMPTS = 16
-        const val PROBE_RAD = 0.08f          // swipe percobaan: sudut jari kecil (~4,6 derajat bila bidikan mengikuti jari 1:1)
-        const val DAMPING = 0.85f            // terapkan sebagian koreksi supaya tidak melampaui sasaran
-        const val STEP_CAP_DEG = 6f          // batas koreksi per swipe sebelum gain terbukti
-        const val STEP_CAP_CONFIRMED_DEG = 15f
+        const val PROBE_RAD = 0.08f
+        const val COARSE_DAMPING = 0.9f
+        const val FINE_DAMPING = 0.75f
+        const val FLIP_DAMPING = 0.6f       // tiap error berbalik tanda (overshoot), redaman dikali ini
+        const val COARSE_CAP_DEG = 12f      // batas langkah zona kasar sebelum gainnya terbukti
+        const val COARSE_CAP_CONFIRMED_DEG = 35f
+        const val FINE_CAP_DEG = 5f
         const val MIN_PX = 3f
         const val GAIN_MIN = 5f
         const val GAIN_MAX = 250f
-        const val NO_EFFECT_DEG = 0.15f      // perubahan lebih kecil dari ini = swipe tidak berpengaruh
-        const val SMALL_DELTA_DEG = 0.4f     // perubahan sekecil ini tidak dipakai memperbarui gain
+        const val NO_EFFECT_DEG = 0.15f
+        const val SMALL_DELTA_DEG = 0.4f
     }
 }

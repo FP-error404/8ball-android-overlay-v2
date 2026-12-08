@@ -54,6 +54,9 @@ object AimRefiner {
         }
     }
 
+    /** Hasil pembacaan garis putih game: sudut (-180..180) dan panjang dari pusat bola putih sampai ujung garis (px frame). */
+    class Result(val angleDeg: Float, val lengthPx: Float)
+
     /**
      * @param hintDeg sudut dari StickDetector (boleh null kalau stik tidak terbaca)
      * @return sudut hasil (-180..180) atau null kalau garis putih tidak cukup panjang/jelas
@@ -68,7 +71,23 @@ object AimRefiner {
         cueY: Float,
         cueRadius: Float,
         hintDeg: Float?
-    ): Float? {
+    ): Float? = refineDetailed(buf, width, height, rowStride, pixelStride, cueX, cueY, cueRadius, hintDeg)?.angleDeg
+
+    /**
+     * Sama seperti [refine] tetapi juga mengembalikan panjang garis putih. Ujung garis game = titik tabrakan
+     * pertama menurut game (ghost ball), dipakai ShotGeometry untuk memastikan bola mana yang dikenai.
+     */
+    fun refineDetailed(
+        buf: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        cueX: Float,
+        cueY: Float,
+        cueRadius: Float,
+        hintDeg: Float?
+    ): Result? {
         if (width < 64 || height < 64 || cueRadius <= 0f) return null
         val frame = Frame(buf, width, height, rowStride, pixelStride)
         val cx = cueX.toDouble()
@@ -108,7 +127,9 @@ object AimRefiner {
         var a = bestDeg
         while (a > 180.0) a -= 360.0
         while (a <= -180.0) a += 360.0
-        return a.toFloat()
+        // Panjang garis: jarak dari pusat bola putih sampai piksel putih terakhir yang menyambung.
+        val run = scoreRay(frame, cx, cy, r0, a)
+        return Result(a.toFloat(), (r0 + run).toFloat())
     }
 
     /** Cari sudut terbaik di sekitar centerDeg, lalu rata-ratakan puncaknya (bobot = skor). */
