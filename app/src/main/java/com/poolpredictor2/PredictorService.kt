@@ -223,6 +223,12 @@ class PredictorService : Service() {
 
     // true kalau sudut bidik terakhir diperhalus dari garis putih panduan game (AimRefiner)
     @Volatile private var aimFromLine = false
+    // Sumber sudut yang BENAR-BENAR dipakai matematika: "garis" (AimRefiner, mentah), "garis-kunci" (garis
+    // terakhir yang dikunci karena garis sedang tertutup) atau "stik" (cadangan dari StickDetector).
+    @Volatile private var aimSource = "stik"
+    // Ujung garis putih game (jarak dari pusat bola putih, dinormalisasi lebar frame) dan kapan terbaca.
+    @Volatile private var gameLineLenNorm = 0f
+    @Volatile private var gameLineMs = 0L
 
     // alasan terakhir garis target ada/tidak ada (untuk Mode Diagnostik)
     @Volatile private var lastGeomNote = ""
@@ -682,7 +688,7 @@ class PredictorService : Service() {
                             (table.bottom * img.height).toInt()
                         )
                         // Sudut stik meleset +-1,5 derajat; perhalus pakai garis putih panduan game.
-                        val refinedAngle = AimRefiner.refine(
+                        val refined = AimRefiner.refineDetailed(
                             plane.buffer, img.width, img.height,
                             plane.rowStride, plane.pixelStride,
                             cue.x * img.width,
@@ -690,6 +696,11 @@ class PredictorService : Service() {
                             cue.radius * img.width,
                             stick?.aimAngleDeg
                         )
+                        val refinedAngle = refined?.angleDeg
+                        if (refined != null) {
+                            gameLineLenNorm = refined.lengthPx / img.width
+                            gameLineMs = SystemClock.uptimeMillis()
+                        }
                         aimFromLine = refinedAngle != null
                         val finalStick: StickState? = if (refinedAngle != null) {
                             stick?.copy(aimAngleDeg = refinedAngle) ?: StickState(refinedAngle, 0)
@@ -745,7 +756,9 @@ class PredictorService : Service() {
                                     tableBounds = bounds,
                                     ballRadius = ballRadius,
                                     aimAngleRad = angleRad,
-                                    cuePower = OverlaySettings.cuePower
+                                    cuePower = OverlaySettings.cuePower,
+                                    // Ujung garis putih game = titik tabrakan pertama menurut game (wasit bola yang dikenai).
+                                    gameLineLength = if (gameLineFresh()) gameLineLenNorm * rw else null
                                 )
                                 updateTargetStub(
                                     plane.buffer, img.width, img.height,
@@ -1043,9 +1056,9 @@ class PredictorService : Service() {
         }
         val aim = detectedAim
         val aimText = if (aim != null) {
-            "stik %.1f".format(aim.aimAngleDeg) + (if (aimFromLine) " (garis)" else "")
+            "sudut %.1f".format(aim.aimAngleDeg) + " ($aimSource)"
         } else {
-            "stik: tidak terbaca"
+            "sudut: tidak terbaca"
         }
         val ms = targetWorkNs / 1_000_000L
         canvas.drawText(
@@ -1384,7 +1397,9 @@ class PredictorService : Service() {
                 while (d < -180f) d += 360f
                 kotlin.math.abs(d)
             }
-            val rawAngle: Float = if (prev == null) {
+            var source = if (fromLine) "garis" else "stik"
+            val rawAngle: Float = if (fromLine || prev == null) {
+                // Garis putih game adalah sumber kebenaran: dipakai apa adanya (tanpa deadband/rata-rata).
                 measured
             } else {
                 var delta = measured - prev.aimAngleDeg
@@ -1395,7 +1410,10 @@ class PredictorService : Service() {
                 when {
                     // Garis putih tidak terbaca (biasanya tertutup overlay karena sudah pas) tapi sudut stik masih
                     // searah dengan sudut garis terakhir: kunci sudut garis, jangan bergeser ke sudut stik.
-                    !fromLine && lockDelta < aimStickOnlyIgnoreDeg -> lastLineAngle
+                    !fromLine && lockDelta < aimStickOnlyIgnoreDeg -> {
+                        source = "garis-kunci"
+                        lastLineAngle
+                    }
                     // Hanya stik (kurang akurat) padahal garis putih baru saja terbaca: abaikan selisih kecil
                     !fromLine && lineIsFresh && absDelta < aimStickOnlyIgnoreDeg -> prev.aimAngleDeg
                     // Tidak ada gerakan berarti: kunci sudut supaya garis tidak bergoyang
@@ -1413,7 +1431,14 @@ class PredictorService : Service() {
             }
             // Perhalus: rata-rata beberapa frame terakhir + deadzone, supaya getaran kecil tidak
             // dikalikan panjang garis pantul.
-            val angle = aimSmoother.push(rawAngle)
+            val angle = if (fromLine) {
+                // Selaraskan smoother ke sudut garis supaya cadangan (stik) mulai dari nilai yang sama.
+                aimSmoother.reset()
+                aimSmoother.push(measured)
+            } else {
+                aimSmoother.push(rawAngle)
+            }
+            aimSource = source
             detectedAim = StickState(angle, stick.votes)
             autoPlayAimFreshAtMs = now
             overlayDirty = true
@@ -1485,7 +1510,7 @@ class PredictorService : Service() {
         }
         val angleText = when {
             capturing && cue != null && aim != null ->
-                "%.1f° (%s)".format(aim.aimAngleDeg, if (aimFromLine) "garis" else "stik")
+                "%.1f° (%s)".format(aim.aimAngleDeg, aimSource)
             capturing && cue != null -> "stik?"
             else -> "-"
         }
@@ -1757,6 +1782,10 @@ class PredictorService : Service() {
         return Pair(wrapDeg(ref + med), fromLine * 2 >= vals.size)
     }
 
+    /** True kalau garis putih game dibaca di frame-frame terakhir dan sudut yang dipakai memang dari garis itu. */
+    private fun gameLineFresh(): Boolean =
+        aimSource == "garis" && SystemClock.uptimeMillis() - gameLineMs <= GAME_LINE_FRESH_MS
+
     private fun wrapDeg(d: Float): Float {
         var x = d
         while (x > 180f) x -= 360f
@@ -1764,15 +1793,19 @@ class PredictorService : Service() {
         return x
     }
 
-    /** Rencana satu swipe pemutar bidikan: titik awal, arah singgung (satuan), dan jarak ke bola putih. */
-    private class AimSwipePlan(val sx: Float, val sy: Float, val tx: Float, val ty: Float, val radius: Float)
+    /** Rencana satu swipe pemutar bidikan: titik awal, arah singgung (satuan), jarak ke bola putih, dan jangkauan. */
+    private class AimSwipePlan(
+        val sx: Float, val sy: Float, val tx: Float, val ty: Float,
+        val radius: Float, val reach: Float
+    )
 
     /**
-     * Swipe pemutar bidikan dibuat SINGGUNG pada jarak tetap dari bola putih (bidikan berputar mengikuti jari
-     * yang melingkari bola putih; makin jauh makin halus). Titik awal dipilih di arah yang paling lega dari
-     * bola lain, dengan seluruh jalur swipe (kedua arah) tetap di dalam meja.
+     * Swipe pemutar bidikan dibuat SINGGUNG pada jarak tertentu dari bola putih (bidikan berputar mengikuti jari
+     * yang melingkari bola putih). Zona KASAR memakai jarak dekat (satu swipe pendek = putaran besar), zona HALUS
+     * jarak jauh (putaran per px kecil). Titik awal dipilih di arah yang paling lega dari bola lain, dengan seluruh
+     * jalur swipe (kedua arah) tetap di dalam meja.
      */
-    private fun planAimSwipe(screenW: Int, screenH: Int): AimSwipePlan? {
+    private fun planAimSwipe(screenW: Int, screenH: Int, zone: AimController.Zone): AimSwipePlan? {
         val table = tableRegion ?: return null
         val cue = detectedCue ?: return null
         val cx = cue.x * screenW
@@ -1783,9 +1816,11 @@ class PredictorService : Service() {
         val tb = table.bottom * screenH
         val tableW = tr - tl
         val margin = tableW * 0.03f
+        val reach = if (zone == AimController.Zone.COARSE) AIM_SWIPE_REACH_COARSE_PX else AIM_SWIPE_REACH_FINE_PX
+        val frac = if (zone == AimController.Zone.COARSE) AIM_SWIPE_RADIUS_COARSE_FRAC else AIM_SWIPE_RADIUS_FINE_FRAC
         val balls = detectedTargets?.balls.orEmpty()
         for (radiusScale in floatArrayOf(1f, 0.7f, 0.5f)) {
-            val r = (tableW * AIM_SWIPE_RADIUS_FRAC * radiusScale).coerceAtLeast(100f)
+            val r = (tableW * frac * radiusScale).coerceAtLeast(90f)
             var best: AimSwipePlan? = null
             var bestD = -1f
             for (k in 0 until 16) {
@@ -1798,8 +1833,8 @@ class PredictorService : Service() {
                 val ty = ux
                 var inside = true
                 for (sgn in floatArrayOf(-1f, 0f, 1f)) {
-                    val px = sx + tx * AIM_SWIPE_REACH_PX * sgn
-                    val py = sy + ty * AIM_SWIPE_REACH_PX * sgn
+                    val px = sx + tx * reach * sgn
+                    val py = sy + ty * reach * sgn
                     if (px < tl + margin || px > tr - margin || py < tt + margin || py > tb - margin) inside = false
                 }
                 if (!inside) continue
@@ -1809,7 +1844,7 @@ class PredictorService : Service() {
                 }
                 if (minD > bestD) {
                     bestD = minD
-                    best = AimSwipePlan(sx, sy, tx, ty, r)
+                    best = AimSwipePlan(sx, sy, tx, ty, r, reach)
                 }
             }
             if (best != null) return best
@@ -1823,26 +1858,30 @@ class PredictorService : Service() {
             apReport("auto aim menyerah", "swipe tidak mengubah sudut; matikan Auto Aim atau putar bidikan manual")
             return
         }
-        val swipe = planAimSwipe(screenW, screenH)
+        // Error besar: zona kasar (jari dekat bola putih). Error kecil: zona halus (jari jauh).
+        val zone = if (kotlin.math.abs(err) > AUTO_AIM_COARSE_ABOVE_DEG) AimController.Zone.COARSE else AimController.Zone.FINE
+        val swipe = planAimSwipe(screenW, screenH, zone)
         if (swipe == null) {
             apReport("auto aim: tak ada titik swipe aman di meja", "bola putih terlalu dekat tepi?")
             return
         }
-        val move = aimController.nextMove(err, swipe.radius)
+        val move = aimController.nextMove(err, swipe.radius, zone)
         if (move == null) {
             apReport("auto aim tak konvergen", "sisa error ${"%.1f".format(err)} derajat setelah ${aimController.attemptsUsed}x")
             return
         }
-        val px = move.px.coerceIn(-AIM_SWIPE_REACH_PX, AIM_SWIPE_REACH_PX)
+        val px = move.px.coerceIn(-swipe.reach, swipe.reach)
         val ex = swipe.sx + swipe.tx * px
         val ey = swipe.sy + swipe.ty * px
-        if (GestureExecutor.swipeFromApp(swipe.sx, swipe.sy, ex, ey, 300L)) {
-            aimPending = AimController.Move(px, swipe.radius)
+        val duration = if (zone == AimController.Zone.COARSE) 220L else 300L
+        if (GestureExecutor.swipeFromApp(swipe.sx, swipe.sy, ex, ey, duration)) {
+            aimPending = AimController.Move(px, swipe.radius, zone)
             aimBeforeDeg = aim
             aimIdleSinceMs = 0L
             val gainTxt = if (aimController.gain.isNaN()) "belajar" else "gain ${aimController.gain.toInt()}"
+            val zoneTxt = if (zone == AimController.Zone.COARSE) "kasar" else "halus"
             apReport(
-                "menggeser bidikan",
+                "menggeser bidikan ($zoneTxt)",
                 "error ${"%.1f".format(err)} derajat, ${px.toInt()}px pada jarak ${swipe.radius.toInt()}px, $gainTxt, percobaan ${aimController.attemptsUsed}"
             )
         } else {
@@ -2362,6 +2401,7 @@ class PredictorService : Service() {
                 )
             }
             val angleRad = (effectiveAngleDeg * PI / 180.0).toFloat()
+            val gameLenNow = if (gameLineFresh()) gameLineLenNorm * rw else null
             val stubDirNow = stubDirForDraw()
             val stubAtNow = ShotGeometry.Vec2(
                 stubBallNormX * rw - locOnScreen[0],
@@ -2377,7 +2417,8 @@ class PredictorService : Service() {
                 cuePower = currentPower,
                 targetDirOverride = stubDirNow,
                 targetDirOverrideAt = stubAtNow,
-                snapHoldPocket = hold
+                snapHoldPocket = hold,
+                gameLineLength = gameLenNow
             )
             // Magnet poket dengan histeresis: poket yang frame lalu menarik garis dilepas lebih sulit.
             // Ganti bola target = lepas kunci.
@@ -2423,9 +2464,9 @@ class PredictorService : Service() {
             val count = detectedTargets?.balls?.size ?: 0
             val aim = detectedAim
             val aimText = if (aim != null) {
-                "stik %.1f".format(aim.aimAngleDeg) + (if (aimFromLine) " (garis)" else "")
+                "sudut %.1f".format(aim.aimAngleDeg) + " ($aimSource)"
             } else {
-                "stik ✗"
+                "sudut ✗"
             }
             val ms = targetWorkNs / 1_000_000L
             canvas.drawText(
@@ -2457,7 +2498,9 @@ class PredictorService : Service() {
             val oy = locOnScreen[1]
             canvas.drawLine(plan.cue.x - ox, plan.cue.y - oy, plan.ghost.x - ox, plan.ghost.y - oy, bestShotPaint)
             canvas.drawLine(plan.target.x - ox, plan.target.y - oy, plan.pocket.x - ox, plan.pocket.y - oy, bestShotPaint)
-            canvas.drawCircle(plan.ghost.x - ox, plan.ghost.y - oy, plan.ballRadius, bestShotPaint)
+            if (OverlaySettings.ghostCircle) {
+                canvas.drawCircle(plan.ghost.x - ox, plan.ghost.y - oy, plan.ballRadius, bestShotPaint)
+            }
             val label = (if (plan === lockedShot) "KUNCI " else "") + "${plan.cutDeg.toInt()}°" +
                 if (plan.scratchRisk) " scratch?" else ""
             canvas.drawText(label, plan.ghost.x - ox + plan.ballRadius + 8f, plan.ghost.y - oy - plan.ballRadius, bestShotTextPaint)
@@ -2514,9 +2557,10 @@ class PredictorService : Service() {
                 tableBounds.bottom
             )
 
-            // Garis cue: Cue Ball -> Ghost Ball.
-            // Tetap biru muda agar tidak terbaca sebagai garis putih panduan game oleh AimRefiner.
-            prediction.cueLine?.let { cueLine ->
+            // Garis cue: Cue Ball -> Ghost Ball. Kalau garis putih game terbaca, garis game sudah menunjukkan
+            // jalur bola putih, jadi overlay hanya menggambar mulai dari UJUNG garis game (jalur bola target).
+            // Garis pink ini hanya jadi cadangan saat garis game tidak terbaca (jangan sampai garis hilang).
+            if (!gameLineFresh()) prediction.cueLine?.let { cueLine ->
                 canvas.drawLine(
                     cueLine.start.x,
                     cueLine.start.y,
@@ -2526,7 +2570,7 @@ class PredictorService : Service() {
                 )
             }
 
-            if (OverlaySettings.ghostBall) {
+            if (OverlaySettings.ghostBall && OverlaySettings.ghostCircle) {
                 prediction.ghostBallCenter?.let { ghost ->
                     canvas.drawCircle(
                         ghost.x,
@@ -2609,12 +2653,16 @@ class PredictorService : Service() {
         private const val AUTO_PLAY_AIM_MAX_AGE_MS = 600L
         private const val AUTO_PLAY_GEOMETRY_MAX_AGE_MS = 500L
         private const val TAG_AP = "AutoPlay"
+        private const val GAME_LINE_FRESH_MS = 400L
         // Auto Aim
         private const val AUTO_AIM_TOL_LINE_DEG = 0.5f      // toleransi error sudut kalau sudut dibaca dari garis putih
         private const val AUTO_AIM_TOL_STICK_DEG = 1.0f     // toleransi kalau hanya dari stik (kurang akurat)
         private const val AUTO_AIM_MEASURE_TIMEOUT_MS = 1200L
-        private const val AIM_SWIPE_RADIUS_FRAC = 0.28f    // jarak titik swipe dari bola putih (pecahan lebar meja)
-        private const val AIM_SWIPE_REACH_PX = 90f          // panjang swipe maksimum ke tiap arah (px)
+        private const val AIM_SWIPE_RADIUS_COARSE_FRAC = 0.10f  // zona kasar: jari dekat bola putih (pecahan lebar meja)
+        private const val AIM_SWIPE_RADIUS_FINE_FRAC = 0.28f    // zona halus: jari jauh dari bola putih
+        private const val AIM_SWIPE_REACH_COARSE_PX = 110f      // panjang swipe maksimum ke tiap arah (px layar)
+        private const val AIM_SWIPE_REACH_FINE_PX = 90f
+        private const val AUTO_AIM_COARSE_ABOVE_DEG = 6f        // error di atas ini memakai zona kasar
         private const val PLAN_ANGLE_DRIFT_DEG = 0.6f       // rencana dianggap berubah kalau sudutnya bergeser sebesar ini
         private const val LOCK_LOSS_MS = 700L               // keputusan terkunci dilepas kalau rencananya hilang selama ini
         private const val EIGHT_CONFIRM_MS = 1500L          // bola 8 baru legal kalau kelompok habis bertahan selama ini
