@@ -90,6 +90,21 @@ import kotlin.math.sin
  */
 class PredictorService : Service() {
 
+    /** Satu keputusan hanya boleh memakai data yang diturunkan dari frame capture identik. */
+    private data class DecisionSnapshot(
+        val frameId: Long,
+        val cue: CueBallState,
+        val target: TargetBallResult,
+        val aim: StickState,
+        val plan: ShotPlanner.Candidate?,
+        val geometry: ShotGeometry.ShotPredictionResult,
+        val capturedAtMs: Long
+    )
+
+    private fun isTargetWorkerBusy(): Boolean = synchronized(trackerLock) {
+        targetBusyToken != null
+    }
+
     private lateinit var windowManager: WindowManager
     private lateinit var themeManager: ThemeManager
     private lateinit var overlayCanvasView: TrajectoryOverlayView
@@ -211,7 +226,11 @@ class PredictorService : Service() {
     // Frame disalin (snapshot) dulu karena Image ditutup setelah onFrame selesai.
     // Worker deteksi berjalan di pool background Kotlin, tidak pernah di Main Thread.
     private var targetScope: CoroutineScope? = null
-    private val targetBusy = AtomicBoolean(false)
+    // Token kepemilikan worker; seluruh akses dilindungi trackerLock.
+    private var targetBusyToken: Long? = null
+    private var nextTargetToken = 1L
+    @Volatile private var detectedTargetsFrameId = -1L
+    @Volatile private var captureFrameId = 0L
     private var targetSnapshot: ByteBuffer? = null    // hanya disentuh thread capture saat worker tidak sibuk
     private val trackerLock = Any()
     @Volatile private var targetGeneration = 0        // naik saat deteksi direset; hasil lama dibuang
@@ -412,7 +431,11 @@ class PredictorService : Service() {
             val handler = Handler(thread.looper)
             captureHandler = handler
 
-            targetBusy.set(false)
+            synchronized(trackerLock) {
+                targetGeneration++
+                targetBusyToken = null
+                targetBallTracker.reset()
+            }
             targetScope?.cancel()
             targetScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -551,6 +574,7 @@ class PredictorService : Service() {
             val img = reader.acquireLatestImage() ?: return
             try {
                 frameCount++
+                val frameId = ++captureFrameId
                 val now = System.currentTimeMillis()
                 if (now - lastFpsTime >= 1000) {
                     lastFps = frameCount * 1000f / (now - lastFpsTime)
@@ -569,8 +593,12 @@ class PredictorService : Service() {
                     lastCueSeenTime = 0L
                     lastTargetTime = 0L
                     targetMissCount = 0
-                    targetGeneration++
-                    synchronized(trackerLock) { targetBallTracker.reset() }
+                    synchronized(trackerLock) {
+                        targetGeneration++
+                        targetBusyToken = null
+                        targetBallTracker.reset()
+                    }
+                    detectedTargetsFrameId = -1L
                     detectedTargets = null
                     stickMissCount = 0
                 }
@@ -626,13 +654,15 @@ class PredictorService : Service() {
                         val tracked = CueBallDetector.track(
                             plane.buffer, img.width, img.height,
                             plane.rowStride, plane.pixelStride,
-                            lastCue, tl, tr
+                            lastCue, tl, tr, tt, tb
                         )
                         if (tracked.state != null) {
                             cue = tracked.state
-                            cueFresh = true
-                            lastCueSeenTime = uptime
-                            autoPlayCueFreshAtMs = uptime
+                            cueFresh = tracked.isFresh
+                            if (tracked.isFresh) {
+                                lastCueSeenTime = uptime
+                                autoPlayCueFreshAtMs = uptime
+                            }
                         } else if (tracked.occupied &&
                             uptime - lastCueSeenTime < Config.CUE_HOLD_MS
                         ) {
@@ -646,36 +676,16 @@ class PredictorService : Service() {
                             tl, tt, tr, tb
                         )
                         if (cue != null) {
-                            cueFresh = true
+                            cueFresh = true // acquire() selalu observasi langsung pada frame ini
                             lastCueSeenTime = uptime
                             autoPlayCueFreshAtMs = uptime
                         }
                     }
                     handleCue(cue)
-                    // Hanya hasil deteksi/tracking aktual; posisi yang sekadar di-hold tidak boleh menembak.
-                    if (cueFresh && cue != null) {
-                        maybeExecuteAutoPlay(cue)
-                    } else if (isAutoPlayEnabled && !autoPlayShotDispatched.get()) {
-                        apReport("bola putih tidak terbaca pada frame ini")
-                    }
+                    // Auto Play dievaluasi setelah aim, planner, dan geometri frame ini selesai.
                     cueNs = SystemClock.elapsedRealtimeNanos() - cStart
 
                     if (cue != null) {
-                        // Detektor Hough lebih berat; saat keputusan sudah terkunci (meja diam) cukup lebih jarang.
-                        val targetInterval = if (OverlaySettings.houghDetector && lockedShot != null) {
-                            TARGET_DETECT_INTERVAL_LOCKED_MS
-                        } else {
-                            TARGET_DETECT_INTERVAL_MS
-                        }
-                        if (uptime - lastTargetTime >= targetInterval && !targetBusy.get()) {
-                            lastTargetTime = uptime
-                            submitTargetDetection(
-                                plane.buffer, img.width, img.height,
-                                plane.rowStride, plane.pixelStride,
-                                table, cue, uptime
-                            )
-                        }
-
                         val sStart = SystemClock.elapsedRealtimeNanos()
                         val stick = StickDetector.detect(
                             plane.buffer, img.width, img.height,
@@ -712,6 +722,22 @@ class PredictorService : Service() {
                         stickNs = SystemClock.elapsedRealtimeNanos() - sStart
                         if (!Config.USE_MOCK_DATA) {
                             updatePlanner(cue, detectedTargets, table.left, table.top, table.right, table.bottom)
+                        }
+
+                        // Submit setelah aim/planner frame ini diperbarui; worker membawa konteks sumbernya.
+                        val targetInterval = if (OverlaySettings.houghDetector && lockedShot != null) {
+                            TARGET_DETECT_INTERVAL_LOCKED_MS
+                        } else {
+                            TARGET_DETECT_INTERVAL_MS
+                        }
+                        val frameAim = detectedAim
+                        if (uptime - lastTargetTime >= targetInterval && !isTargetWorkerBusy()) {
+                            lastTargetTime = uptime
+                            submitTargetDetection(
+                                plane.buffer, img.width, img.height,
+                                plane.rowStride, plane.pixelStride,
+                                table, cue, frameAim, uptime, frameId
+                            )
                         }
 
                         val aim = detectedAim
@@ -770,7 +796,7 @@ class PredictorService : Service() {
                                 // Aturan: bola pertama yang disentuh harus bola yang legal (kalau pola bola terbaca).
                                 val legalNow = plannerLegal
                                 val firstHit = pred.targetBallNumber
-                                val ruleOk = firstHit == null || legalNow.isEmpty() || legalNow.contains(firstHit)
+                                val ruleOk = legalNow.isNotEmpty() && firstHit != null && legalNow.contains(firstHit)
                                 // Hanya tembakan LANGSUNG ke poket (tanpa pantulan bantalan) yang boleh jadi jalan pintas.
                                 pocketValidSinceMs = if (pred.targetBallNumber != null && ruleOk &&
                                     pred.targetLine.size == 1 &&
@@ -839,6 +865,8 @@ class PredictorService : Service() {
                     }
                 }
 
+                // Auto Play dipicu saat worker mengembalikan target untuk frame sumber yang sama.
+
                 if (tableDue || cueDue) {
                     val tCount = detectedTargets?.balls?.size ?: 0
                     val sVotes = detectedAim?.votes ?: 0
@@ -864,49 +892,155 @@ class PredictorService : Service() {
         pixelStride: Int,
         table: TableRegion,
         cue: CueBallState,
-        uptime: Long
+        aim: StickState?,
+        uptime: Long,
+        frameId: Long
     ) {
         val scope = targetScope ?: return
-        val dup = src.duplicate()
-        dup.rewind()
-        val need = dup.limit()
-        val existing = targetSnapshot
-        val snap: ByteBuffer = if (existing != null && existing.capacity() >= need) {
-            existing
-        } else {
-            ByteBuffer.allocate(need).also { targetSnapshot = it }
-        }
-        snap.clear()
-        snap.put(dup)
-        snap.flip()
+        val session: Long
+        val generation: Int
+        val buffer: ByteBuffer
+        val aimHint: Float? = aim?.aimAngleDeg
 
-        val gen = targetGeneration
-        val buffer: ByteBuffer = snap
-        // Sudut bidik terakhir: dipakai detektor untuk relaksasi filter khusus kandidat dekat sinar.
-        val aimHint: Float? = detectedAim?.aimAngleDeg
-        targetBusy.set(true)
+        // Pendaftaran token, salin buffer, dan generation dilakukan atomik.
+        synchronized(trackerLock) {
+            if (targetBusyToken != null) return
+            generation = targetGeneration
+            session = nextTargetToken++
+            targetBusyToken = session
+
+            val dup = src.duplicate()
+            dup.rewind()
+            val need = dup.limit()
+            // Buffer unik per session: worker lama yang dibatalkan tidak berbagi memori
+            // dengan worker baru meskipun generation berubah saat deteksi masih berjalan.
+            val snap = ByteBuffer.allocate(need)
+            targetSnapshot = snap
+            snap.clear()
+            snap.put(dup)
+            snap.flip()
+            buffer = snap
+        }
+
         scope.launch {
             val t0 = SystemClock.elapsedRealtimeNanos()
             try {
-                val result: TargetBallResult? = try {
-                    val raw = if (OverlaySettings.houghDetector) {
+                val raw = try {
+                    if (OverlaySettings.houghDetector) {
                         TargetBallDetector.detectHough(buffer, width, height, rowStride, pixelStride, table, cue)
                     } else {
                         TargetBallDetector.detectHalfResolution(
                             buffer, width, height, rowStride, pixelStride, table, cue, aimHint
                         )
                     }
-                    synchronized(trackerLock) { targetBallTracker.update(raw, uptime) }
                 } catch (_: Exception) {
-                    val st = synchronized(trackerLock) { targetBallTracker.update(null, uptime) }
-                    if (st.balls.isNotEmpty()) st else null
+                    null
                 }
-                if (gen == targetGeneration) handleTargets(result)
+
+                val result = synchronized(trackerLock) {
+                    // Validasi sebelum tracker.update(): worker usang tidak boleh menyentuh state tracker.
+                    if (targetBusyToken != session || targetGeneration != generation) {
+                        null
+                    } else {
+                        val tracked = targetBallTracker.update(raw, width, height, uptime)
+                        if (tracked.balls.isNotEmpty()) tracked else null
+                    }
+                }
+                val sessionStillCurrent = synchronized(trackerLock) {
+                    targetBusyToken == session && targetGeneration == generation
+                }
+                if (sessionStillCurrent && result == null) {
+                    detectedTargetsFrameId = frameId
+                    captureHandler?.post {
+                        if (targetGeneration == generation && detectedTargetsFrameId == frameId) {
+                            handleTargets(null)
+                            updatePlanner(cue, null, table.left, table.top, table.right, table.bottom)
+                        }
+                    }
+                }
+                if (result != null && aim == null && sessionStillCurrent) {
+                    detectedTargetsFrameId = frameId
+                    captureHandler?.post {
+                        if (targetGeneration == generation && detectedTargetsFrameId == frameId) {
+                            handleTargets(result)
+                            updatePlanner(cue, result, table.left, table.top, table.right, table.bottom)
+                        }
+                    }
+                }
+                if (result != null && aim != null && sessionStillCurrent) {
+                    val rw = realW
+                    val rh = realH
+                    if (rw > 0 && rh > 0) {
+                        val bounds = ShotGeometry.TableBounds(
+                            left = table.left * rw, top = table.top * rh,
+                            right = table.right * rw, bottom = table.bottom * rh
+                        )
+                        val radius = TargetBallDetector.BALL_TABLE_FRACTION * bounds.width
+                        val midX = (bounds.left + bounds.right) * 0.5f
+                        val pockets = listOf(
+                            ShotGeometry.Vec2(bounds.left, bounds.top),
+                            ShotGeometry.Vec2(midX, bounds.top),
+                            ShotGeometry.Vec2(bounds.right, bounds.top),
+                            ShotGeometry.Vec2(bounds.left, bounds.bottom),
+                            ShotGeometry.Vec2(midX, bounds.bottom),
+                            ShotGeometry.Vec2(bounds.right, bounds.bottom)
+                        )
+                        val cueBall = ShotGeometry.BallState(0, ShotGeometry.Vec2(cue.x * rw, cue.y * rh))
+                        val objectBalls = result.balls.map { ball ->
+                            ShotGeometry.BallState(
+                                number = ball.number,
+                                position = ShotGeometry.Vec2(ball.position.x * rw, ball.position.y * rh),
+                                isPocketed = ball.isPocketed
+                            )
+                        }
+                        val prediction = ShotGeometry.calculateShot(
+                            cueBall = cueBall, objectBalls = objectBalls, pockets = pockets,
+                            tableBounds = bounds, ballRadius = radius,
+                            aimAngleRad = (aim.aimAngleDeg * PI / 180.0).toFloat(),
+                            cuePower = OverlaySettings.cuePower,
+                            gameLineLength = null
+                        )
+                        val firstHit = prediction.targetBallNumber
+                        val pocketOk = !OverlaySettings.autoPlayPocketOnly ||
+                            prediction.targetPathStatus == ShotGeometry.TargetPathStatus.VALID_POCKET
+                        detectedTargetsFrameId = frameId
+                        captureHandler?.post {
+                            if (targetGeneration != generation || detectedTargetsFrameId != frameId) return@post
+                            handleTargets(result)
+                            // Planner dan legal target dihitung ulang dari target hasil frame yang sama.
+                            updatePlanner(cue, result, table.left, table.top, table.right, table.bottom)
+                            val legalNow = plannerLegal
+                            val legalHit = legalNow.isNotEmpty() && firstHit != null && legalNow.contains(firstHit)
+                            if (legalHit && prediction.targetLine.isNotEmpty() && pocketOk) {
+                                val directPocket = prediction.targetLine.size == 1 &&
+                                    prediction.targetPathStatus == ShotGeometry.TargetPathStatus.VALID_POCKET
+                                pocketValidSinceMs = if (directPocket) {
+                                    if (pocketValidSinceMs == 0L) SystemClock.uptimeMillis() else pocketValidSinceMs
+                                } else {
+                                    0L
+                                }
+                                val snapshot = DecisionSnapshot(
+                                    frameId = frameId, cue = cue, target = result, aim = aim,
+                                    plan = lockedShot ?: plannerBest, geometry = prediction, capturedAtMs = uptime
+                                )
+                                autoPlayGeometryFreshAtMs = SystemClock.uptimeMillis()
+                                geomValidSinceMs = if (geomValidSinceMs == 0L) autoPlayGeometryFreshAtMs else geomValidSinceMs
+                                maybeExecuteAutoPlay(snapshot)
+                            } else {
+                                autoPlayGeometryFreshAtMs = 0L
+                                geomValidSinceMs = 0L
+                                if (legalNow.isEmpty()) apReport("legal target tidak diketahui; tembakan ditolak")
+                            }
+                        }
+                    }
+                }
             } catch (_: Exception) {
-                // abaikan; frame berikutnya mencoba lagi
+                // Worker gagal; tidak mengubah state worker/tracker milik session lain.
             } finally {
                 targetWorkNs = SystemClock.elapsedRealtimeNanos() - t0
-                targetBusy.set(false)
+                synchronized(trackerLock) {
+                    if (targetBusyToken == session) targetBusyToken = null
+                }
             }
         }
     }
@@ -1351,7 +1485,9 @@ class PredictorService : Service() {
         if (result != null && result.balls.isNotEmpty()) {
             targetMissCount = 0
             detectedTargets = result
-            autoPlayTargetFreshAtMs = SystemClock.uptimeMillis()
+            if (result.observations.any { it.observedThisFrame }) {
+                autoPlayTargetFreshAtMs = SystemClock.uptimeMillis()
+            }
             overlayDirty = true
         } else {
             targetMissCount++
@@ -1470,7 +1606,12 @@ class PredictorService : Service() {
         captureHandler = null
         targetScope?.cancel(); targetScope = null
         targetSnapshot = null
-        targetGeneration++
+        synchronized(trackerLock) {
+            targetGeneration++
+            targetBusyToken = null
+            targetBallTracker.reset()
+        }
+        detectedTargetsFrameId = -1L
         tableRegion = null
         detectedCue = null
         detectedTargets = null
@@ -1480,7 +1621,6 @@ class PredictorService : Service() {
         autoPlayAimFreshAtMs = 0L
         autoPlayGeometryFreshAtMs = 0L
         geomValidSinceMs = 0L
-        synchronized(trackerLock) { targetBallTracker.reset() }
     }
 
     private fun setCaptureStatus(text: String) {
@@ -1907,7 +2047,8 @@ class PredictorService : Service() {
      * geometri semuanya segar, sudut diam, dan prediksi ShotGeometry valid. Setiap penolakan dicatat
      * lewat apReport() supaya kelihatan berhenti di pengecekan yang mana.
      */
-    private fun maybeExecuteAutoPlay(cue: CueBallState) {
+    private fun maybeExecuteAutoPlay(snapshot: DecisionSnapshot) {
+        val cue = snapshot.cue
         if (!isAutoPlayEnabled) return
         if (autoPlayShotDispatched.get()) {
             apReport("sudah menembak (Pause lalu Play untuk menembak lagi)")
@@ -1921,8 +2062,8 @@ class PredictorService : Service() {
             apReport("gesture lain masih berjalan")
             return
         }
-        val aim = detectedAim?.aimAngleDeg
-        if (aim == null || !aim.isFinite()) {
+        val aim = snapshot.aim.aimAngleDeg
+        if (!aim.isFinite()) {
             apReport("sudut bidik belum terbaca")
             return
         }
@@ -1943,6 +2084,16 @@ class PredictorService : Service() {
         }
 
         val now = SystemClock.uptimeMillis()
+        if (snapshot.frameId != detectedTargetsFrameId || snapshot.target.balls.isEmpty()) {
+            apReport("target bukan dari frame keputusan")
+            return
+        }
+        if (now - snapshot.capturedAtMs > AUTO_PLAY_GEOMETRY_MAX_AGE_MS ||
+            snapshot.geometry.targetBallNumber == null
+        ) {
+            apReport("snapshot geometri tidak valid/basi")
+            return
+        }
         // Semua sumber wajib berasal dari hasil aktual yang masih segar (bukan posisi/sudut hold).
         val cueAge = now - autoPlayCueFreshAtMs
         if (cueAge > AUTO_PLAY_CUE_MAX_AGE_MS) {
@@ -1989,12 +2140,15 @@ class PredictorService : Service() {
             // Planner punya prioritas. Jalan pintas "bidikan sekarang sudah masuk poket" hanya dipakai kalau
             // planner sama sekali tidak punya rencana, dan hanya untuk tembakan langsung (tanpa pantulan).
             val pocketSince = pocketValidSinceMs
-            val noPlanner = lockedShot == null && plannerBest == null
-            val alreadyGood = noPlanner && pocketSince != 0L && now - pocketSince >= AUTO_AIM_PLAN_STABLE_MS
+            val noPlanner = snapshot.plan == null
+            val directPocketNow = snapshot.geometry.targetLine.size == 1 &&
+                snapshot.geometry.targetPathStatus == ShotGeometry.TargetPathStatus.VALID_POCKET
+            val alreadyGood = noPlanner && directPocketNow && pocketSince != 0L &&
+                now - pocketSince >= AUTO_AIM_PLAN_STABLE_MS
             if (alreadyGood) {
                 apReport("planner kosong; bidikan sekarang langsung masuk poket")
             } else {
-                plan = lockedShot
+                plan = snapshot.plan
                 if (plan == null) {
                     if (plannerBest == null || now - plannerUpdatedMs > AUTO_AIM_PLAN_MAX_AGE_MS) {
                         apReport("planner belum punya rencana", plannerNote)
@@ -2047,6 +2201,11 @@ class PredictorService : Service() {
                 apReport("menunggu geometri stabil", "${geomStable}/${autoPlayGeomStableMs}ms")
                 return
             }
+        }
+
+        if (!OverlaySettings.isPowerBarConfigValid()) {
+            apReport("konfigurasi power bar tidak valid", "powerBarFullY harus lebih besar dari powerBarStartY")
+            return
         }
 
         val power = if (plan != null && OverlaySettings.autoPower) {

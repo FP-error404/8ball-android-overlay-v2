@@ -23,7 +23,9 @@ data class CueBallState(
  */
 data class CueTrack(
     val state: CueBallState?,
-    val occupied: Boolean
+    val occupied: Boolean,
+    /** true hanya jika piksel frame ini benar-benar mengobservasi posisi cue. */
+    val isFresh: Boolean = false
 )
 
 /**
@@ -214,7 +216,9 @@ object CueBallDetector {
         pixelStride: Int,
         last: CueBallState,
         tableLeft: Int,
-        tableRight: Int
+        tableRight: Int,
+        tableTop: Int,
+        tableBottom: Int
     ): CueTrack {
         val tableW = (tableRight - tableLeft).toFloat()
         if (tableW < 64f) return CueTrack(null, false)
@@ -225,10 +229,16 @@ object CueBallDetector {
         val lx = last.x * width
         val ly = last.y * height
         val reach = (TRACK_REACH * ballRadiusPx).toInt()
-        val x0 = max(0, (lx - reach).toInt())
-        val x1 = min(width - 1, (lx + reach).toInt())
-        val y0 = max(0, (ly - reach).toInt())
-        val y1 = min(height - 1, (ly + reach).toInt())
+        // ROI tracking wajib tetap berada di dalam batas meja, bukan seluruh frame.
+        val roiLeft = tableLeft.coerceIn(0, width - 1)
+        val roiRight = tableRight.coerceIn(0, width - 1)
+        val roiTop = tableTop.coerceIn(0, height - 1)
+        val roiBottom = tableBottom.coerceIn(0, height - 1)
+        if (roiRight <= roiLeft || roiBottom <= roiTop) return CueTrack(null, false)
+        val x0 = max(roiLeft, (lx - reach).toInt())
+        val x1 = min(roiRight, (lx + reach).toInt())
+        val y0 = max(roiTop, (ly - reach).toInt())
+        val y1 = min(roiBottom, (ly + reach).toInt())
         if (x1 <= x0 || y1 <= y0) return CueTrack(null, false)
 
         // Kumpulkan piksel krem di jendela
@@ -280,13 +290,18 @@ object CueBallDetector {
         val score = min(1f, inCount / expected)
         val moved = CueBallState(px / width, py / height, creamRadiusPx / width, score)
 
-        val state: CueBallState? = when {
-            inCount >= full -> moved
-            inCount >= partial && shift > MOVED_SHIFT * ballRadiusPx -> moved
-            inCount >= partial -> last   // tertutup sebagian, bola tidak bergerak: tahan posisi
-            else -> null
+        val state: CueBallState?
+        val isFresh: Boolean
+        when {
+            inCount >= full -> { state = moved; isFresh = true }
+            inCount >= partial && shift > MOVED_SHIFT * ballRadiusPx -> { state = moved; isFresh = true }
+            inCount >= partial -> {
+                state = last // tertutup sebagian dan tidak bergeser: posisi hanya di-hold
+                isFresh = false
+            }
+            else -> { state = null; isFresh = false }
         }
-        return CueTrack(state, occupied)
+        return CueTrack(state, occupied, isFresh)
     }
 
     private fun isOccupied(
