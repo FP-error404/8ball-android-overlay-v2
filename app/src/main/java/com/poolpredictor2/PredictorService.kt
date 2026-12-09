@@ -265,6 +265,8 @@ class PredictorService : Service() {
     @Volatile private var stubBallNormX = 0f
     @Volatile private var stubBallNormY = 0f
     @Volatile private var stubUpdatedMs = 0L
+    // Terakhir kali garis game BENAR-BENAR terbaca detektor (bukan sekadar dikunci). Hanya untuk diagnostik.
+    @Volatile private var stubDetectedMs = 0L
     // Kunci hasil garis putih: aim dan bola yang sama = garis game yang sama, jadi hasil dipertahankan
     // (tidak kedaluwarsa 300 ms) dan selisih kecil diabaikan supaya garis target tidak bergoyang.
     @Volatile private var stubKeyAimDeg = Float.NaN
@@ -993,12 +995,19 @@ class PredictorService : Service() {
                                 isPocketed = ball.isPocketed
                             )
                         }
+                        // Masukan SAMA dengan yang dipakai overlay saat menggambar (arah garis putih game
+                        // dari bola target + panjang garis bidik game), supaya Auto Play memutuskan
+                        // berdasarkan lintasan yang sama dengan yang dilihat pemain di layar.
+                        val stubDirAp = stubDirForDraw()
+                        val stubAtAp = ShotGeometry.Vec2(stubBallNormX * rw, stubBallNormY * rh)
                         val prediction = ShotGeometry.calculateShot(
                             cueBall = cueBall, objectBalls = objectBalls, pockets = pockets,
                             tableBounds = bounds, ballRadius = radius,
                             aimAngleRad = (aim.aimAngleDeg * PI / 180.0).toFloat(),
                             cuePower = OverlaySettings.cuePower,
-                            gameLineLength = null
+                            targetDirOverride = stubDirAp,
+                            targetDirOverrideAt = stubAtAp,
+                            gameLineLength = if (gameLineFresh()) gameLineLenNorm * rw else null
                         )
                         val firstHit = prediction.targetBallNumber
                         val pocketOk = !OverlaySettings.autoPlayPocketOnly ||
@@ -1434,6 +1443,7 @@ class PredictorService : Service() {
             stubBallNormX = ball.position.x
             stubBallNormY = ball.position.y
             stubUpdatedMs = now
+            stubDetectedMs = now
             var diff = stub.angleDeg - computedDeg
             while (diff > 180f) diff -= 360f
             while (diff < -180f) diff += 360f
@@ -1448,7 +1458,7 @@ class PredictorService : Service() {
             // Aim dan bola tidak berubah: garis game juga tidak berubah. Pertahankan hasil terakhir.
             stubUpdatedMs = now
             dbgStubNote = "garis game: tak terbaca frame ini, dikunci (aim dan bola sama) " +
-                "(${"%.1f".format(stubAngleDeg)})"
+                "(${"%.1f".format(stubAngleDeg)}) terakhir terbaca ${now - stubDetectedMs}ms lalu"
         } else {
             val fresh = now - stubUpdatedMs <= STUB_MAX_AGE_MS && stubAngleDeg.isFinite()
             if (!fresh) stubAngleDeg = Float.NaN
