@@ -1425,7 +1425,8 @@ class PredictorService : Service() {
             var da = aimNow - stubKeyAimDeg
             while (da > 180f) da -= 360f
             while (da < -180f) da += 360f
-            keySame = kotlin.math.abs(da) < STUB_KEY_AIM_DEG &&
+            val keyAimTol = if (aimSource == "garis") STUB_KEY_AIM_LINE_DEG else STUB_KEY_AIM_DEG
+            keySame = kotlin.math.abs(da) < keyAimTol &&
                 kotlin.math.abs(ball.position.x - stubBallNormX) < STUB_KEY_BALL_NORM &&
                 kotlin.math.abs(ball.position.y - stubBallNormY) < STUB_KEY_BALL_NORM
         }
@@ -2666,7 +2667,17 @@ class PredictorService : Service() {
             val ox = locOnScreen[0]
             val oy = locOnScreen[1]
             canvas.drawLine(plan.cue.x - ox, plan.cue.y - oy, plan.ghost.x - ox, plan.ghost.y - oy, bestShotPaint)
-            canvas.drawLine(plan.target.x - ox, plan.target.y - oy, plan.pocket.x - ox, plan.pocket.y - oy, bestShotPaint)
+            run {
+                val tx = plan.target.x - ox
+                val ty = plan.target.y - oy
+                val px = plan.pocket.x - ox
+                val py = plan.pocket.y - oy
+                val len = kotlin.math.hypot((px - tx).toDouble(), (py - ty).toDouble()).toFloat()
+                val gap = STUB_GAP_BALL_R * plan.ballRadius
+                if (len > gap) {
+                    canvas.drawLine(tx + (px - tx) / len * gap, ty + (py - ty) / len * gap, px, py, bestShotPaint)
+                }
+            }
             if (OverlaySettings.ghostCircle) {
                 canvas.drawCircle(plan.ghost.x - ox, plan.ghost.y - oy, plan.ballRadius, bestShotPaint)
             }
@@ -2762,25 +2773,26 @@ class PredictorService : Service() {
                 val isDark = (r + g + b) < 120
 
                 targetSolidPaint.color = targetColor
-                for (segment in targetLines) {
-                    if (isDark) {
-                        canvas.drawLine(
-                            segment.start.x, segment.start.y,
-                            segment.end.x, segment.end.y,
-                            targetDarkOutlinePaint
-                        )
+                val stubGap = STUB_GAP_BALL_R * TargetBallDetector.BALL_TABLE_FRACTION * tableBounds.width
+                for ((segIdx, segment) in targetLines.withIndex()) {
+                    var sx = segment.start.x
+                    var sy = segment.start.y
+                    val ex = segment.end.x
+                    val ey = segment.end.y
+                    if (segIdx == 0) {
+                        // Segmen pertama dimulai di pusat bola target, tempat game menggambar garis putih
+                        // pendeknya. Jangan menimpanya; lanjutkan dari ujung garis game.
+                        val segLen = kotlin.math.hypot((ex - sx).toDouble(), (ey - sy).toDouble()).toFloat()
+                        if (segLen <= stubGap) continue
+                        sx += (ex - sx) / segLen * stubGap
+                        sy += (ey - sy) / segLen * stubGap
                     }
-                    canvas.drawLine(
-                        segment.start.x, segment.start.y,
-                        segment.end.x, segment.end.y,
-                        targetSolidPaint
-                    )
+                    if (isDark) {
+                        canvas.drawLine(sx, sy, ex, ey, targetDarkOutlinePaint)
+                    }
+                    canvas.drawLine(sx, sy, ex, ey, targetSolidPaint)
                     if (appearance?.pattern == TargetBallPattern.STRIPE) {
-                        canvas.drawLine(
-                            segment.start.x, segment.start.y,
-                            segment.end.x, segment.end.y,
-                            targetStripeOverlayPaint
-                        )
+                        canvas.drawLine(sx, sy, ex, ey, targetStripeOverlayPaint)
                     }
                 }
 
@@ -2842,6 +2854,13 @@ class PredictorService : Service() {
         private const val AUTO_AIM_FINAL_STABLE_MS = 150L  // sudut diam sebelum menembak kalau memakai rencana terkunci
         private const val STUB_MAX_AGE_MS = 300L    // hasil garis putih game dianggap basi setelah ini
         private const val STUB_KEY_AIM_DEG = 0.6f   // aim berubah kurang dari ini = garis game yang sama
+        // Kalau sudut bidik dibaca dari garis putih game (akurat ~0,1 derajat), kunci jauh lebih ketat:
+        // pada tembakan hampir lurus, selisih 0,5 derajat saja menggeser arah bola target belasan derajat.
+        private const val STUB_KEY_AIM_LINE_DEG = 0.25f
+        // Garis target overlay baru mulai sejauh ini (kelipatan radius bola) dari pusat bola target, supaya
+        // tidak menutupi garis putih pendek bawaan game (panjang sekitar 3-4,5 radius). Overlay yang menutupi
+        // garis itu membuat detektor gagal membacanya, lalu arah kembali ke hitungan ghost yang meleset.
+        private const val STUB_GAP_BALL_R = 4.6f
         private const val STUB_KEY_BALL_NORM = 0.003f   // bola bergeser kurang dari ini (normalized) = sama
         private const val STUB_DEADBAND_DEG = 1.2f  // selisih pembacaan lebih kecil dari ini (kunci sama) diabaikan
         private const val AIM_LOG_TAG = "PP2_AIM"
