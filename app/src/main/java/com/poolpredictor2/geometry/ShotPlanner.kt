@@ -50,6 +50,10 @@ object ShotPlanner {
     private const val SIDE_APPROACH_DEG = 48f     // sudut masuk maksimum ke poket samping
     private const val CLEARANCE_FACTOR = 0.97f    // jarak bebas minimum = 2R x faktor ini
     private const val SCRATCH_PENALTY = 45f
+    // Bola putih menempel rel (pusat <= sekian radius dari rel): tembakan yang arahnya masuk ke rel itu
+    // tidak realistis (stik tidak punya ruang, bola langsung memantul), jadi kandidatnya dibuang.
+    private const val FROZEN_RAIL_GAP_R = 1.5f
+    private const val FROZEN_RAIL_INTO_DOT = 0.35f
     // Model power: gesekan meja konstan, jadi jarak yang ditempuh bola ~ (kecepatan awal)^2 ~ power^2.
     // Bola putih harus menempuh jarak ke ghost ball, lalu bola target mendapat kecepatan ~ cos(potongan)
     // dari kecepatan bola putih dan harus menempuh jarak ke poket (plus sisa supaya masuk).
@@ -113,6 +117,11 @@ object ShotPlanner {
         val cy = (bounds.top + bounds.bottom) * 0.5f
         val clearance = 2f * ballRadius * CLEARANCE_FACTOR
         val out = ArrayList<Candidate>()
+        val frozenGap = FROZEN_RAIL_GAP_R * ballRadius
+        val frozenLeft = cue.x - bounds.left < frozenGap
+        val frozenRight = bounds.right - cue.x < frozenGap
+        val frozenTop = cue.y - bounds.top < frozenGap
+        val frozenBottom = bounds.bottom - cue.y < frozenGap
 
         for (t in live) {
             if (t.number !in legal) continue
@@ -132,6 +141,11 @@ object ShotPlanner {
                 val dCG = cg.length()
                 if (dCG < ballRadius) continue
                 val aimDir = cg.normalized()
+                if ((frozenLeft && aimDir.x < -FROZEN_RAIL_INTO_DOT) ||
+                    (frozenRight && aimDir.x > FROZEN_RAIL_INTO_DOT) ||
+                    (frozenTop && aimDir.y < -FROZEN_RAIL_INTO_DOT) ||
+                    (frozenBottom && aimDir.y > FROZEN_RAIL_INTO_DOT)
+                ) continue
 
                 val cosCut = dot(aimDir, dir).coerceIn(-1f, 1f)
                 val cutDeg = Math.toDegrees(acos(cosCut.toDouble())).toFloat()
