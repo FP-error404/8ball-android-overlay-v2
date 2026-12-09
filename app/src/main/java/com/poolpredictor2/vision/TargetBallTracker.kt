@@ -53,20 +53,24 @@ class TargetBallTracker {
             val matchThresholdPx = (2f * rPx).coerceAtLeast(1f)
             var bestTrack: TrackedBall? = null
             var bestDistPx = matchThresholdPx
+            // Cadangan: track terdekat yang warna/polanya TIDAK cocok. Hanya dipakai kalau tidak ada
+            // track yang cocok secara visual di dalam ambang jarak.
+            var mismatchTrack: TrackedBall? = null
+            var mismatchDistPx = matchThresholdPx
 
             val app = rawAppearances[ball.number]
 
             for (track in tracks) {
                 if (track.id in matchedIds) continue
 
-                // Jarak tetap menjadi gate utama. Jika detector memberi informasi
-                // visual yang cukup, warna/pola dipakai sebagai tie-breaker supaya
-                // dua bola yang berdekatan tidak mudah tertukar saat satu frame noisy.
+                // Jarak tetap menjadi gate utama (< 2 radius). Di dalam gate, track yang cocok secara
+                // visual SELALU didahulukan, walau lebih jauh dari track yang tidak cocok; dua bola yang
+                // berdekatan tidak boleh tertukar hanya karena urutan iterasi.
                 val distPx = hypot(
                     ((ball.position.x - track.x) * frameWidth).toDouble(),
                     ((ball.position.y - track.y) * frameHeight).toDouble()
                 ).toFloat()
-                if (distPx >= bestDistPx) continue
+                if (distPx >= matchThresholdPx) continue
 
                 val visualMismatch = when {
                     track.appearance == null || app == null -> false
@@ -79,11 +83,17 @@ class TargetBallTracker {
                     else -> false
                 }
 
-                if (!visualMismatch || bestTrack == null) {
-                    bestDistPx = distPx
-                    bestTrack = track
+                if (!visualMismatch) {
+                    if (distPx < bestDistPx) {
+                        bestDistPx = distPx
+                        bestTrack = track
+                    }
+                } else if (distPx < mismatchDistPx) {
+                    mismatchDistPx = distPx
+                    mismatchTrack = track
                 }
             }
+            if (bestTrack == null) bestTrack = mismatchTrack
 
             if (bestTrack != null) {
                 // Deadband: getaran deteksi yang kecil tidak boleh menggeser bola, kalau tidak
