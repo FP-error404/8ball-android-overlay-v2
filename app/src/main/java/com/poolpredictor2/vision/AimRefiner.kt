@@ -27,6 +27,12 @@ object AimRefiner {
     private const val WHITE_MIN = 180          // kanal terendah (R,G,B) minimal segini
     private const val WHITE_SPREAD = 70        // selisih kanal tertinggi - terendah maksimal segini
     private const val GAP_LIMIT = 6            // putus lebih dari ini = garis berakhir
+    // Garis cue overlay (pink) ikut tertangkap dan menutupi awal garis putih game selama keduanya masih
+    // berdekatan. Kalau garis game baru bergeser sedikit (1-2 derajat), bagian dekat bola putih tertutup
+    // sampai sekitar 75-200 px, sehingga jalur "menyambung dari bola putih" gagal dan sudut basi terkunci.
+    // Dengan hint stik, awal jalur boleh tertutup sampai sekian px; setelah piksel putih pertama, aturan
+    // GAP_LIMIT biasa berlaku dan jalur tetap wajib menyambung >= MIN_HITS_WITH_HINT piksel.
+    private const val START_GAP_MAX = 260
     private const val MIN_HITS_WITH_HINT = 60  // garis min ~60 px; yang lebih pendek biasanya tick/pantulan ring game, bukan garis bidik
     private const val MIN_HITS_GLOBAL = 60     // tanpa sudut stik: garis min ~60 px DAN harus unik
     private const val UNIQUE_EXCLUDE_DEG = 6.0 // puncak lain di luar +-6 derajat dianggap pesaing
@@ -96,7 +102,7 @@ object AimRefiner {
 
         val bestDeg: Double
         if (hintDeg != null) {
-            val found = bestInWindow(frame, cx, cy, r0, hintDeg.toDouble(), WINDOW_DEG)
+            val found = bestInWindow(frame, cx, cy, r0, hintDeg.toDouble(), WINDOW_DEG, START_GAP_MAX)
             if (found.second < MIN_HITS_WITH_HINT) return null
             bestDeg = found.first
         } else {
@@ -128,8 +134,10 @@ object AimRefiner {
         while (a > 180.0) a -= 360.0
         while (a <= -180.0) a += 360.0
         // Panjang garis: jarak dari pusat bola putih sampai piksel putih terakhir yang menyambung.
-        val run = scoreRay(frame, cx, cy, r0, a)
-        return Result(a.toFloat(), (r0 + run).toFloat())
+        val startGap = if (hintDeg != null) START_GAP_MAX else GAP_LIMIT
+        val end = scoreRayFull(frame, cx, cy, r0, a, startGap)
+        val length = if (end.hits > 0) end.lastK + 1.0 else r0
+        return Result(a.toFloat(), length.toFloat())
     }
 
     /** Cari sudut terbaik di sekitar centerDeg, lalu rata-ratakan puncaknya (bobot = skor). */
@@ -139,7 +147,8 @@ object AimRefiner {
         cy: Double,
         r0: Double,
         centerDeg: Double,
-        halfWidthDeg: Double
+        halfWidthDeg: Double,
+        startGapMax: Int = GAP_LIMIT
     ): Pair<Double, Int> {
         val n = (halfWidthDeg * 2.0 / FINE_STEP_DEG).roundToInt() + 1
         val degs = DoubleArray(n)
@@ -147,7 +156,7 @@ object AimRefiner {
         var bestI = 0
         for (i in 0 until n) {
             degs[i] = centerDeg - halfWidthDeg + i * FINE_STEP_DEG
-            scores[i] = scoreRay(frame, cx, cy, r0, degs[i])
+            scores[i] = scoreRayFull(frame, cx, cy, r0, degs[i], startGapMax).hits
             if (scores[i] > scores[bestI]) bestI = i
         }
         val best = scores[bestI]
@@ -165,8 +174,25 @@ object AimRefiner {
         return Pair(sumD / sumW, best)
     }
 
+    private class RayScore(val hits: Int, val lastK: Double)
+
     /** Jumlah piksel putih menyambung dari bola putih sepanjang sinar deg (toleransi 1 px ke samping). */
-    private fun scoreRay(frame: Frame, cx: Double, cy: Double, r0: Double, deg: Double): Int {
+    private fun scoreRay(frame: Frame, cx: Double, cy: Double, r0: Double, deg: Double): Int =
+        scoreRayFull(frame, cx, cy, r0, deg, GAP_LIMIT).hits
+
+    /**
+     * Seperti [scoreRay], tapi sebelum piksel putih PERTAMA sinar boleh kosong sampai [startGapMax] px
+     * (awal garis game bisa tertutup garis overlay). Mengembalikan juga jarak (px dari pusat bola putih)
+     * piksel putih terakhir yang menyambung.
+     */
+    private fun scoreRayFull(
+        frame: Frame,
+        cx: Double,
+        cy: Double,
+        r0: Double,
+        deg: Double,
+        startGapMax: Int
+    ): RayScore {
         val t = Math.toRadians(deg)
         val c = cos(t)
         val s = sin(t)
@@ -175,6 +201,7 @@ object AimRefiner {
         val maxR = hypot(frame.width.toDouble(), frame.height.toDouble())
         var hits = 0
         var miss = 0
+        var lastK = -1.0
         var k = r0
         while (k < maxR) {
             val x = cx + k * c
@@ -188,12 +215,13 @@ object AimRefiner {
             if (hit) {
                 hits++
                 miss = 0
+                lastK = k
             } else {
                 miss++
-                if (miss > GAP_LIMIT) break
+                if (miss > (if (hits == 0) startGapMax else GAP_LIMIT)) break
             }
             k += 1.0
         }
-        return hits
+        return RayScore(hits, lastK)
     }
 }
